@@ -7,6 +7,26 @@
 
 ## [Unreleased]
 
+**ABI 13 → 14**（**增量**：既有符号与语义不变，新增样式扩展/字体注册/选区矩形）：
+
+- 新增 `rrk_style_set_para_spacing_em` / `rrk_style_set_letter_spacing` /
+  `rrk_style_set_page_padding`（段落间距、字间距、页边距不再需要改排版出口签名）。
+- 新增 `rrk_register_font_bytes`：宿主与内核加载同一份字体字节，消除
+  Flutter/Parley 跨引擎字宽不一致。
+- 新增 `rrk_rects_for_range`：章内 UTF-8 字节区间 → 页内高亮/选区矩形。
+- `rrk_hit_test` JSON 增 `range` / `link` / `image`；`rrk_pages_json` 的页对象增
+  `images`，run 对象增 `u`/`st`/`sup`/`sub` 样式位。
+- 解析层：`<pre>` 保留原始空格/缩进/换行；`u/ins`、`s/strike/del`、`sup/sub`
+  进入 `StyleFlags`；EPUB/MOBI 图片块自动补 `size_hint`。
+- 大文件内容指纹改为稀疏采样（> 4 MiB：长度 + 头/中/尾各 64 KiB），
+  `rrk_layout` RLAY schema 4、内容缓存 RRKM schema 3，旧缓存自动失效重算。
+- `layout_pages_cached` 命中内容级缓存，避免重复解压清洗。
+
+宿主侧：Dart 封装 `kRrkAbiVersion = 14`，新增 `RrkStyle` 间距/边距 setter、
+`RrkEngine.registerFontBytes`、`RrkBook.hitTestInfo` / `rectsForRange`、
+`openBookAsync` / `loadChapterAsync` / `pagesOfAsync`（Isolate）。
+C 头文件与预编译原生库必须同步升级。
+
 **ABI 12 → 13**（**破坏性**：四个排版出口签名改为只接样式/视口句柄）：
 
 - `rrk_style_create` / `rrk_style_destroy` / `rrk_style_set_font_family` /

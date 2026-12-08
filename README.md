@@ -15,7 +15,7 @@
 | TXT | 重排 | ✅ | 编码检测（chardetng）+ 流式分章 |
 | EPUB | 重排 | ✅ | OPF/NCX 目录、清洗白名单、资源管线 |
 | MOBI / AZW3 | 重排 | ✅ | **自研** PalmDOC LZ77 + HUFF/CDIC 解压 |
-| PDF | 固定版式 + 重排 | ✅ | **自研** L1 文本抽取/重排 + L2 光栅（路径/图像/CID 字形/裁剪/透明度/渐变） |
+| PDF | 固定版式 + 重排 | ⏸ 暂停 | 自研 L1 文本抽取/重排 + L2 光栅代码保留；**入口已关闭**（open 返回 1002），恢复时在 `shared_registry()` 重新注册 |
 | CBZ | 页级图库 | ✅ | 数字自然序页索引、图片直出 |
 
 ### 核心能力
@@ -25,7 +25,7 @@
 - **排版内核**（`rrk-layout`，parley 引擎）：测量/断行/BiDi/分页，纯函数口径
   `layout(chapter, style, viewport) -> Vec<LayoutPage>`，同一输入同一输出；
 - **双渲染模式**：几何模式（`LayoutPage` 行表 + 文本 run → 宿主自绘，选区/hitTest 可用）
-  与整页栅格化（PDF 原版页 / CBZ 图页 → RGBA 位图）；
+  与整页栅格化（CBZ 图页 → RGBA 位图；PDF 原版页渲染代码保留但入口暂停）；
 - **三要素布局缓存**（`rrk-cache`）：`contentHash × styleHash × viewportHash` 精确失效，
   内存 LRU（保护窗口）+ 磁盘落盘（校验和 + 损坏隔离），实测命中提速 ~93%；
 - **进度真值**：`(chapterId, charOffset)` 语义坐标，与视口/字号无关，换设备/换字号秒恢复；
@@ -199,7 +199,7 @@ release 构建、Windows x64 实测（完整数据见
 | 打开 24MB MOBI（1509 章） | 394 ms |
 | 排版 87KB 长章（67 页） | 23.9 ms（parley） |
 | 布局缓存命中 | 1.6 ms（提速 ~93%） |
-| PDF 原版页渲染 @900px | 15–23 ms/页 |
+| PDF 原版页渲染 @900px（入口暂停前基线） | 15–23 ms/页 |
 | 全书搜索（7.1MB EPUB / 1152 章，命中 23750） | 204 ms（1188 批跨 FFI） |
 | BM25 建索引（同上，380544 词项） | 915 ms，序列化 9.5MB |
 
@@ -221,7 +221,7 @@ rust_reader_kernel/
 │   ├── rrk-ffi/             # C ABI（Dart/Flutter/任意宿主）
 │   └── rrk-inspect/         # CLI 诊断工具
 ├── bindings/dart/rrk_reader # Dart FFI 封装包
-├── demo/flutter_reader/     # Flutter 阅读页 demo（几何自绘 + PDF 原版页）
+├── demo/flutter_reader/     # Flutter 阅读页 demo（几何自绘 + 插图/选区）
 ├── fixtures/                # 公开测试样本（txt/epub/cbz/pdf）
 ├── docs/                    # 设计方案与性能基准
 └── .github/workflows/ci.yml # CI：单测 + Dart/Flutter 检查 + 三平台产物

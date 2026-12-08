@@ -11,3 +11,4 @@ rrk-format.workspace = true
 rrk-cache.workspace = true
 rrk-markup.workspace = true
 rrk-zip.workspace = true
+rrk-image.workspace = true

@@ -23,8 +23,8 @@ use rrk_cache::{CacheKey, CacheKind};
 use rrk_format::{BookSource, ContentSource, FormatAdapter, IndexCache, NullIndexCache};
 use rrk_markup::{attr, clean_xhtml, local_name, tokenize, CleanResult, Token};
 use rrk_model::{
-    Block, BookMeta, ChapterContent, ChapterEntry, ChapterId, ChapterKind, FormatId,
-    Resource, ResourceKey, RrkError, RrkErrorKind, RrkResult, TocNode,
+    Block, BookMeta, ChapterContent, ChapterEntry, ChapterId, ChapterKind, FormatId, Resource,
+    ResourceKey, RrkError, RrkErrorKind, RrkResult, TocNode,
 };
 use rrk_txt::match_heading;
 
@@ -88,9 +88,7 @@ fn assemble_text(c: &MobiContainer) -> RrkResult<Vec<u8>> {
         let chunk = match c.compression {
             COMPRESSION_NONE => raw.to_vec(),
             COMPRESSION_PALMDOC => decompress_palmdoc(raw),
-            COMPRESSION_HUFF_CDIC => {
-                huff.as_mut().expect("huff loaded").unpack(raw)?
-            }
+            COMPRESSION_HUFF_CDIC => huff.as_mut().expect("huff loaded").unpack(raw)?,
             other => {
                 return Err(RrkError::new(
                     RrkErrorKind::UnsupportedFormat,
@@ -134,7 +132,8 @@ fn find_pagebreaks(text: &[u8]) -> Vec<usize> {
     while i + 9 <= text.len() {
         if text[i] == b'<' {
             let rest = &text[i + 1..];
-            let lower_starts = |s: &[u8], p: &[u8]| s.len() >= p.len() && s[..p.len()].eq_ignore_ascii_case(p);
+            let lower_starts =
+                |s: &[u8], p: &[u8]| s.len() >= p.len() && s[..p.len()].eq_ignore_ascii_case(p);
             let tag_len = if lower_starts(rest, b"mbp:pagebreak") {
                 13
             } else if lower_starts(rest, b"pagebreak") {
@@ -236,8 +235,12 @@ fn scan_filepos_anchors(text: &[u8]) -> Vec<(usize, String)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while out.len() < 2000 {
-        let Some(pos) = s[i..].find("<a").map(|p| i + p) else { break };
-        let Some(tag_end) = s[pos..].find('>').map(|p| pos + p) else { break };
+        let Some(pos) = s[i..].find("<a").map(|p| i + p) else {
+            break;
+        };
+        let Some(tag_end) = s[pos..].find('>').map(|p| pos + p) else {
+            break;
+        };
         let tag = &s[pos..tag_end];
         let Some(fp) = tag.find("filepos") else {
             i = tag_end + 1;
@@ -251,7 +254,11 @@ fn scan_filepos_anchors(text: &[u8]) -> Vec<(usize, String)> {
         {
             num_start += 1;
         }
-        while num_start < tag.len() && (tag.as_bytes()[num_start] == b'=' || tag.as_bytes()[num_start] == b'"' || tag.as_bytes()[num_start] == b'\'') {
+        while num_start < tag.len()
+            && (tag.as_bytes()[num_start] == b'='
+                || tag.as_bytes()[num_start] == b'"'
+                || tag.as_bytes()[num_start] == b'\'')
+        {
             num_start += 1;
         }
         let num_end = tag[num_start..]
@@ -392,9 +399,10 @@ fn index_ok(
     raw_len: usize,
 ) -> bool {
     !spans.is_empty()
-        && spans.iter().enumerate().all(|(i, &(s, e))| {
-            s <= e && e <= raw_len && (i == 0 || spans[i - 1].1 <= s)
-        })
+        && spans
+            .iter()
+            .enumerate()
+            .all(|(i, &(s, e))| s <= e && e <= raw_len && (i == 0 || spans[i - 1].1 <= s))
         && entries.len() == spans.len()
         && entries.iter().enumerate().all(|(i, en)| {
             en.id == i as u32 && en.byte_range == (spans[i].0 as u64, spans[i].1 as u64)
@@ -403,9 +411,9 @@ fn index_ok(
 }
 
 fn toc_ok(nodes: &[TocNode], n_chapters: usize) -> bool {
-    nodes.iter().all(|n| {
-        (n.chapter as usize) < n_chapters && toc_ok(&n.children, n_chapters)
-    })
+    nodes
+        .iter()
+        .all(|n| (n.chapter as usize) < n_chapters && toc_ok(&n.children, n_chapters))
 }
 
 impl MobiBook {
@@ -489,7 +497,8 @@ impl MobiBook {
                 let mut toc: Vec<TocNode> = Vec::new();
                 let mut path: Vec<usize> = Vec::new();
                 for (filepos, title, depth) in items {
-                    let Some(idx) = spans.iter().position(|&(s, e)| filepos >= s && filepos < e) else {
+                    let Some(idx) = spans.iter().position(|&(s, e)| filepos >= s && filepos < e)
+                    else {
                         continue;
                     };
                     if entries[idx].title.is_none() {
@@ -528,7 +537,11 @@ impl MobiBook {
         };
 
         let name = src.name().unwrap_or("未命名");
-        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name).to_string();
+        let stem = name
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(name)
+            .to_string();
         let format = if name.to_ascii_lowercase().ends_with(".azw3") {
             FormatId::Azw3
         } else {
@@ -559,10 +572,19 @@ impl MobiBook {
                 .filter(|s| !s.is_empty()),
             format,
             content_hash,
-            cover: container.cover_record.map(|r| ResourceKey(format!("rec:{}", r))),
+            cover: container
+                .cover_record
+                .map(|r| ResourceKey(format!("rec:{}", r))),
         };
 
-        Ok(Self { meta, container, text: raw_arc, spans, entries, toc })
+        Ok(Self {
+            meta,
+            container,
+            text: raw_arc,
+            spans,
+            entries,
+            toc,
+        })
     }
 
     /// 资源记录号 → 记录切片。
@@ -641,6 +663,31 @@ impl FormatAdapter for MobiAdapter {
     }
 }
 
+fn probe_mobi_image_sizes(blocks: &mut [Block], container: &MobiContainer) {
+    for b in blocks {
+        match b {
+            Block::Image { key, size_hint, .. } => {
+                if size_hint.is_none() {
+                    if let Some(idx) = key
+                        .0
+                        .strip_prefix("rec:")
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        // 只读 64 KiB 头部：图片尺寸在文件头，避免整张图入堆。
+                        if let Ok(data) = container.record_prefix(idx, 64 * 1024) {
+                            if let Some(dim) = rrk_image::dimensions(&data) {
+                                *size_hint = Some((dim.width, dim.height));
+                            }
+                        }
+                    }
+                }
+            }
+            Block::Quote { blocks } => probe_mobi_image_sizes(blocks, container),
+            _ => {}
+        }
+    }
+}
+
 fn sniff_mime(data: &[u8]) -> &'static str {
     if data.starts_with(&[0xFF, 0xD8]) {
         "image/jpeg"
@@ -674,7 +721,8 @@ impl BookSource for MobiBook {
         let (start, end) = (entry.byte_range.0 as usize, entry.byte_range.1 as usize);
         let seg = &self.text[start..end];
         let seg_str = parse::decode_text(seg, self.container.text_encoding);
-        let cleaned = clean_xhtml(&seg_str);
+        let mut cleaned = clean_xhtml(&seg_str);
+        probe_mobi_image_sizes(&mut cleaned.blocks, &self.container);
         Ok(ChapterContent {
             id,
             text: Arc::from(cleaned.text),
@@ -733,7 +781,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../fuzz/seed-corpus/format_open/seed.mobi"
         );
-        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
         let src = ContentSource::from_bytes(Some("seed.mobi".into()), bytes);
         let book = MobiAdapter.open(&src).unwrap();
         assert_eq!(book.meta().title, "RRK Seed");
@@ -750,7 +800,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../fuzz/seed-corpus/format_open/seed.mobi"
         );
-        let Ok(bytes) = std::fs::read(seed) else { return };
+        let Ok(bytes) = std::fs::read(seed) else {
+            return;
+        };
         let dir = std::env::temp_dir().join("rrk_mobi_fp");
         std::fs::create_dir_all(&dir).unwrap();
         // 唯一文件名：并行测试不抢句柄（Windows 尤甚）
@@ -780,7 +832,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../fuzz/seed-corpus/format_open/seed.mobi"
         );
-        let Ok(bytes) = std::fs::read(seed) else { return };
+        let Ok(bytes) = std::fs::read(seed) else {
+            return;
+        };
         let dir = std::env::temp_dir().join("rrk_mobi_path");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("t_open_{}.mobi", std::process::id()));
@@ -819,7 +873,8 @@ mod tests {
 
     #[test]
     fn scan_filepos() {
-        let text = "<a filepos=\"00000123\">第一章 开始</a> 其它 <a href=\"#x\">忽略</a>".as_bytes();
+        let text =
+            "<a filepos=\"00000123\">第一章 开始</a> 其它 <a href=\"#x\">忽略</a>".as_bytes();
         let anchors = scan_filepos_anchors(text);
         assert_eq!(anchors, vec![(123usize, "第一章 开始".to_string())]);
     }
@@ -873,12 +928,20 @@ mod tests {
         let mut bad = entries.clone();
         bad[1].byte_range = (0, 9);
         assert!(!index_ok(&spans, &bad, &toc, 25), "章表与 spans 错位应拒");
-        assert!(!index_ok(&spans, &entries, &[TocNode {
-            title: "x".into(),
-            chapter: 9,
-            anchor: None,
-            children: vec![],
-        }], 25), "目录章号越界应拒");
+        assert!(
+            !index_ok(
+                &spans,
+                &entries,
+                &[TocNode {
+                    title: "x".into(),
+                    chapter: 9,
+                    anchor: None,
+                    children: vec![],
+                }],
+                25
+            ),
+            "目录章号越界应拒"
+        );
     }
 
     /// NCX 解析：嵌套深度、src 两种形态（`#` 锚/纯数字）、无 filepos 丢节点。
@@ -964,7 +1027,12 @@ mod tests {
         assert_eq!(book.toc[0].chapter, 0);
         assert_eq!(book.toc[1].title, "Ch2");
         assert_eq!(book.toc[1].chapter, 1);
-        assert_eq!(book.toc[1].children.len(), 1, "嵌套子节点应挂上: {:?}", book.toc[1].children);
+        assert_eq!(
+            book.toc[1].children.len(),
+            1,
+            "嵌套子节点应挂上: {:?}",
+            book.toc[1].children
+        );
         assert_eq!(book.toc[1].children[0].title, "Ch3");
         assert_eq!(book.toc[1].children[0].chapter, 2);
         // NCX 标题回填章标题

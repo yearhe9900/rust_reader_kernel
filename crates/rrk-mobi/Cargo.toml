@@ -12,4 +12,5 @@ rrk-cache.workspace = true
 rrk-markup.workspace = true
 rrk-txt.workspace = true
 rrk-source.workspace = true
+rrk-image.workspace = true
 encoding_rs.workspace = true

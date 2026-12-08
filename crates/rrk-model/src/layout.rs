@@ -18,6 +18,15 @@ pub enum Align {
     Justify,
 }
 
+/// 页面四边内边距（逻辑像素 px；排版时视口扣除边距，导出坐标自动偏移）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PagePadding {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
 /// 样式规格（styleHash 输入；任何字段变化 → 布局缓存失效）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleSpec {
@@ -34,6 +43,12 @@ pub struct StyleSpec {
     pub para_indent_em: f32,
     /// 对齐方式（见 [`Align`]）。
     pub align: Align,
+    /// 段落间距，单位 em（默认 0.35em）。
+    pub para_spacing_em: f32,
+    /// 字间距（px，默认 0.0）。
+    pub letter_spacing: f32,
+    /// 页面四边内边距（默认全 0.0）。
+    pub page_padding: PagePadding,
 }
 
 impl Default for StyleSpec {
@@ -46,6 +61,9 @@ impl Default for StyleSpec {
             line_height: 1.6,
             para_indent_em: 2.0,
             align: Align::Start,
+            para_spacing_em: 0.35,
+            letter_spacing: 0.0,
+            page_padding: PagePadding::default(),
         }
     }
 }
@@ -81,6 +99,10 @@ pub struct TextRun {
     pub font_size: f32,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub superscript: bool,
+    pub subscript: bool,
     /// run 像素宽度（hit_test 按比例定位用）。
     pub width: f32,
     /// 文本范围（章文本 UTF-8 字节偏移）。
@@ -122,7 +144,11 @@ pub enum RenderResult {
     /// 模式 A：几何 → 宿主自绘。
     Geometry(LayoutPage),
     /// 模式 B：整页栅格化。
-    Bitmap { width: u32, height: u32, rgba: Vec<u8> },
+    Bitmap {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +156,7 @@ pub enum RenderResult {
 // ---------------------------------------------------------------------------
 
 const RLAY_MAGIC: &[u8; 4] = b"RLAY";
-const RLAY_SCHEMA: u32 = 3; // v3: TextRun 新增 cluster 边界表；旧 payload 整体丢弃重算
+const RLAY_SCHEMA: u32 = 4; // v4: 段落间距计入行槽 + 行内样式扩展位；旧 payload 丢弃重算
 
 struct W(Vec<u8>);
 impl W {
@@ -195,7 +221,13 @@ pub fn encode_pages(pages: &[LayoutPage]) -> Vec<u8> {
             w.f32(r.x);
             w.f32(r.baseline);
             w.f32(r.font_size);
-            w.u8(((r.bold as u8) << 1) | r.italic as u8);
+            let flags = ((r.bold as u8) << 1)
+                | (r.italic as u8)
+                | ((r.underline as u8) << 2)
+                | ((r.strikethrough as u8) << 3)
+                | ((r.superscript as u8) << 4)
+                | ((r.subscript as u8) << 5);
+            w.u8(flags);
             w.u32(r.range.0);
             w.u32(r.range.1);
             w.f32(r.width);
@@ -282,6 +314,10 @@ pub fn decode_pages(data: &[u8]) -> Option<Vec<LayoutPage>> {
                 font_size,
                 bold: flags & 2 != 0,
                 italic: flags & 1 != 0,
+                underline: flags & 4 != 0,
+                strikethrough: flags & 8 != 0,
+                superscript: flags & 16 != 0,
+                subscript: flags & 32 != 0,
                 width,
                 range,
                 clusters,
@@ -310,8 +346,14 @@ pub fn decode_pages(data: &[u8]) -> Option<Vec<LayoutPage>> {
         pages.push(LayoutPage {
             index,
             chapter,
-            start: SemanticPos { chapter, char_offset: start_off },
-            end: SemanticPos { chapter, char_offset: end_off },
+            start: SemanticPos {
+                chapter,
+                char_offset: start_off,
+            },
+            end: SemanticPos {
+                chapter,
+                char_offset: end_off,
+            },
             lines,
             runs,
             images,
@@ -328,14 +370,26 @@ pub fn decode_pages(data: &[u8]) -> Option<Vec<LayoutPage>> {
 /// 样式哈希输入（三要素之二）。
 pub fn style_hash(s: &StyleSpec) -> u64 {
     // 增量喂入（免 64B Vec 拼接；每次 pagesOf/page_at 都会调）；字节序与旧实现
-    // 逐字段拼接完全一致，已有磁盘缓存不失效。
+    // 逐字段拼接完全一致，默认新增字段不改变哈希。
     use crate::{fnv1a64_update, FNV_INIT};
     let mut h = FNV_INIT;
     h = fnv1a64_update(h, s.font_family.as_bytes());
     h = fnv1a64_update(h, &s.font_size.to_bits().to_le_bytes());
     h = fnv1a64_update(h, &s.line_height.to_bits().to_le_bytes());
     h = fnv1a64_update(h, &s.para_indent_em.to_bits().to_le_bytes());
-    fnv1a64_update(h, &[s.align as u8])
+    h = fnv1a64_update(h, &[s.align as u8]);
+    if (s.para_spacing_em - 0.35).abs() > 1e-6
+        || s.letter_spacing != 0.0
+        || s.page_padding != PagePadding::default()
+    {
+        h = fnv1a64_update(h, &s.para_spacing_em.to_bits().to_le_bytes());
+        h = fnv1a64_update(h, &s.letter_spacing.to_bits().to_le_bytes());
+        h = fnv1a64_update(h, &s.page_padding.left.to_bits().to_le_bytes());
+        h = fnv1a64_update(h, &s.page_padding.top.to_bits().to_le_bytes());
+        h = fnv1a64_update(h, &s.page_padding.right.to_bits().to_le_bytes());
+        h = fnv1a64_update(h, &s.page_padding.bottom.to_bits().to_le_bytes());
+    }
+    h
 }
 
 /// 视口哈希输入（三要素之三）。
@@ -357,11 +411,27 @@ mod tests {
         vec![LayoutPage {
             index: 0,
             chapter: 3,
-            start: SemanticPos { chapter: 3, char_offset: 10 },
-            end: SemanticPos { chapter: 3, char_offset: 99 },
+            start: SemanticPos {
+                chapter: 3,
+                char_offset: 10,
+            },
+            end: SemanticPos {
+                chapter: 3,
+                char_offset: 99,
+            },
             lines: vec![
-                LineEntry { start: 10, end: 50, height: 28.0, para_start: true },
-                LineEntry { start: 50, end: 99, height: 28.0, para_start: false },
+                LineEntry {
+                    start: 10,
+                    end: 50,
+                    height: 28.0,
+                    para_start: true,
+                },
+                LineEntry {
+                    start: 50,
+                    end: 99,
+                    height: 28.0,
+                    para_start: false,
+                },
             ],
             runs: vec![TextRun {
                 line: 0,
@@ -370,6 +440,10 @@ mod tests {
                 font_size: 18.0,
                 bold: true,
                 italic: false,
+                underline: false,
+                strikethrough: false,
+                superscript: false,
+                subscript: false,
                 range: (10, 50),
                 width: 40.0,
                 clusters: vec![(10, 0.0), (30, 20.0), (50, 40.0)],
@@ -397,7 +471,10 @@ mod tests {
     fn rlay_corruption_returns_none() {
         // 校验和由 RRKC 容器层负责（rrk-cache）；RLAY 层负责结构自洽（截断/长度错乱 → None）
         let bytes = encode_pages(&sample_pages());
-        assert!(decode_pages(&bytes[..bytes.len() - 5]).is_none(), "截断应拒收");
+        assert!(
+            decode_pages(&bytes[..bytes.len() - 5]).is_none(),
+            "截断应拒收"
+        );
         let mut truncated_len = bytes.clone();
         truncated_len[4] = 0xFF; // schema 号篡改
         assert!(decode_pages(&truncated_len).is_none(), "schema 不符应拒收");
@@ -409,8 +486,16 @@ mod tests {
         let mut s2 = s1.clone();
         s2.font_size = 20.0;
         assert_ne!(style_hash(&s1), style_hash(&s2));
-        let v = Viewport { width: 390.0, height: 844.0, dpr: 3.0 };
-        let v2 = Viewport { width: 400.0, height: 844.0, dpr: 3.0 };
+        let v = Viewport {
+            width: 390.0,
+            height: 844.0,
+            dpr: 3.0,
+        };
+        let v2 = Viewport {
+            width: 400.0,
+            height: 844.0,
+            dpr: 3.0,
+        };
         assert_ne!(viewport_hash(&v), viewport_hash(&v2));
     }
 }

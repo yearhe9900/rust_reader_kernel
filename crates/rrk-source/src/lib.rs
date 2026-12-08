@@ -20,9 +20,11 @@
 //!
 //! ## 与内容指纹的关系
 //!
-//! 缓存失效键需要「任意字节变动 → 指纹变」。这要求**读到全部字节**，
-//! 但**不要求全部驻留**：[`fingerprint_of`] 按块顺序读、增量哈希，
-//! 峰值内存 = 一个块（默认 1 MiB），与文件大小无关。
+//! 小文件（≤ 4 MiB）缓存失效键需要「任意字节变动 → 指纹变」，此时
+//! [`fingerprint_of`] 按块顺序读、增量哈希，峰值内存 = 一个块（默认 1 MiB）。
+//! 大文件为避开整盘顺序读，只采样长度 + 头/中/尾各 64 KiB；采样区间由
+//! [`rrk_model::fingerprint_sample_ranges`] 统一，路径源/内存源/整包同值。
+//! 代价是长度不变且只改非采样区间时可能复用旧缓存（见 `rrk-format` 文档）。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -47,11 +49,17 @@ pub trait ByteSource: Send + Sync {
     /// 从 `off` 起读至多 `len` 字节（越界截断，不报错）。
     fn read_at(&self, off: u64, len: usize) -> RrkResult<Vec<u8>>;
 
+    /// 快速指纹（用于大文件开书免全盘读；未提供时回退到流式全量哈希）。
+    fn fast_fingerprint(&self) -> Option<u64> {
+        None
+    }
+
     /// 读全部字节（少数确需整包的场景用；优先用 [`fingerprint_of`] 增量哈希）。
     fn read_all(&self) -> RrkResult<Vec<u8>> {
         let n = self.len();
         let n = usize::try_from(n).map_err(|_| {
-            RrkError::unsupported("内容源过大：单次读入超出地址空间").with_context(format!("{n} 字节"))
+            RrkError::unsupported("内容源过大：单次读入超出地址空间")
+                .with_context(format!("{n} 字节"))
         })?;
         self.read_at(0, n)
     }
@@ -79,7 +87,11 @@ impl FileSource {
             .metadata()
             .map_err(|e| RrkError::io("读取文件元信息失败").with_context(e.to_string()))?
             .len();
-        Ok(Self { path, file: Mutex::new(file), len })
+        Ok(Self {
+            path,
+            file: Mutex::new(file),
+            len,
+        })
     }
 
     /// 源路径（供日志/诊断）。
@@ -91,6 +103,10 @@ impl FileSource {
 impl ByteSource for FileSource {
     fn len(&self) -> u64 {
         self.len
+    }
+
+    fn fast_fingerprint(&self) -> Option<u64> {
+        sampled_fingerprint(self.len, |off, len| self.read_at(off, len).ok())
     }
 
     fn read_at(&self, off: u64, len: usize) -> RrkResult<Vec<u8>> {
@@ -141,6 +157,10 @@ impl ByteSource for MemSource {
         self.data.len() as u64
     }
 
+    fn fast_fingerprint(&self) -> Option<u64> {
+        sampled_fingerprint(self.len(), |off, len| self.read_at(off, len).ok())
+    }
+
     fn read_at(&self, off: u64, len: usize) -> RrkResult<Vec<u8>> {
         if len == 0 || off >= self.data.len() as u64 {
             return Ok(Vec::new());
@@ -164,7 +184,11 @@ pub struct SourceReader {
 
 impl SourceReader {
     pub fn new(src: Arc<dyn ByteSource>) -> Self {
-        Self { src, pos: 0, chunk: 64 * 1024 }
+        Self {
+            src,
+            pos: 0,
+            chunk: 64 * 1024,
+        }
     }
 
     /// 设定拉取块大小（0 或过小 → 退回 64 KiB）。
@@ -204,24 +228,43 @@ impl Read for SourceReader {
     }
 }
 
-/// 内容指纹：按块**顺序读 + 增量哈希**，峰值内存 = 一个块。
+/// 内容指纹：小文件按块**顺序读 + 增量哈希**（峰值内存 = 一个块），大文件
+/// 走长度 + 头/中/尾稀疏采样（`ByteSource::fast_fingerprint` 提供）。
 ///
-/// 与 `rrk_format::content_fingerprint(&[u8])` **同值**（同一 FNV-1a 序列
-/// + 同一长度前缀），因此：
+/// 与 `rrk_format::content_fingerprint(&[u8])` **同值**（同一采样区间 +
+/// 同一 FNV-1a 序列 + 同一长度前缀），因此：
 /// - 路径源可以「不整包驻留」也算出与内存源一致的指纹；
 /// - 缓存键在两种源之间一致（同一本书走路径开书与走内存开书，命中同一缓存）。
 ///
-/// 块大小 1 MiB：IO 次数与内存占用折中（1 MiB 缓冲，顺序读几乎全命中页缓存）。
+/// 小文件块大小 1 MiB：IO 次数与内存占用折中（1 MiB 缓冲，顺序读几乎全命中页缓存）。
+/// 大文件稀疏指纹：总大小 + 头/中/尾各 64 KiB（区间由 `rrk_model` 统一给出，
+/// 保证路径源、内存源与整包 `content_fingerprint` 使用同一口径）。
+fn sampled_fingerprint(
+    total: u64,
+    mut read: impl FnMut(u64, usize) -> Option<Vec<u8>>,
+) -> Option<u64> {
+    let ranges = rrk_model::fingerprint_sample_ranges(total)?;
+    let mut h = fnv1a64_update(FNV_INIT, &total.to_le_bytes());
+    for (off, len) in ranges {
+        let block = read(off, len)?;
+        h = fnv1a64_update(h, &block);
+    }
+    Some(h)
+}
+
 pub fn fingerprint_of(src: &dyn ByteSource) -> RrkResult<u64> {
+    if let Some(fp) = src.fast_fingerprint() {
+        return Ok(fp);
+    }
     const CHUNK: usize = 1024 * 1024;
     let total = src.len();
     let mut h = fnv1a64_update(FNV_INIT, &total.to_le_bytes());
     let mut off = 0u64;
     while off < total {
         let want = ((total - off) as usize).min(CHUNK);
-        let block = src.read_at(off, want).map_err(|e| {
-            RrkError::io("流式哈希读取失败").with_context(e.to_string())
-        })?;
+        let block = src
+            .read_at(off, want)
+            .map_err(|e| RrkError::io("流式哈希读取失败").with_context(e.to_string()))?;
         if block.is_empty() {
             break; // 源提前 EOF（截断文件）：按已读部分收尾
         }
@@ -276,17 +319,24 @@ mod tests {
         let dir = std::env::temp_dir().join("rrk_source_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fp.bin");
-        // 跨块边界（1 MiB 块）测试：确保分块拼接与整包一致
-        let data: Vec<u8> = (0..(3 * 1024 * 1024u32)).map(|i| (i % 97) as u8).collect();
+        // > 4 MiB：同时覆盖稀疏快速指纹与流式/整包口径的一致性
+        let data: Vec<u8> = (0..(5 * 1024 * 1024u32)).map(|i| (i % 97) as u8).collect();
         std::fs::write(&path, &data).unwrap();
 
-        let batch = rrk_model::fnv1a64_update(
-            rrk_model::fnv1a64_update(rrk_model::FNV_INIT, &(data.len() as u64).to_le_bytes()),
-            &data,
+        // 大文件口径 = 长度前缀 + 头/中/尾采样；路径源与内存源必须同值。
+        let mut batch = rrk_model::fnv1a64_update(
+            rrk_model::FNV_INIT,
+            &(data.len() as u64).to_le_bytes(),
         );
+        for (off, len) in rrk_model::fingerprint_sample_ranges(data.len() as u64)
+            .expect("5 MiB 应走稀疏采样")
+        {
+            let start = off as usize;
+            batch = rrk_model::fnv1a64_update(batch, &data[start..start + len]);
+        }
         let fs = FileSource::open(&path).unwrap();
-        assert_eq!(fingerprint_of(&fs).unwrap(), batch, "流式指纹须与整包一致");
-        assert_eq!(fingerprint_of(&mem(&data)).unwrap(), batch);
+        assert_eq!(fingerprint_of(&fs).unwrap(), batch, "路径源指纹口径不一致");
+        assert_eq!(fingerprint_of(&mem(&data)).unwrap(), batch, "内存源指纹口径不一致");
         std::fs::remove_file(&path).ok();
     }
 
@@ -295,7 +345,10 @@ mod tests {
         let a: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
         let mut b = a.clone();
         b[777] ^= 0x01;
-        assert_ne!(fingerprint_of(&mem(&a)).unwrap(), fingerprint_of(&mem(&b)).unwrap());
+        assert_ne!(
+            fingerprint_of(&mem(&a)).unwrap(),
+            fingerprint_of(&mem(&b)).unwrap()
+        );
     }
 
     #[test]

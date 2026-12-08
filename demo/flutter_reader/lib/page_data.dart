@@ -9,6 +9,7 @@ class PageData {
     required this.height,
     required this.lines,
     required this.runs,
+    required this.images,
   });
 
   final int index;
@@ -17,6 +18,7 @@ class PageData {
   final double height;
   final List<LineData> lines;
   final List<RunData> runs;
+  final List<ImageData> images;
 
   static PageData fromReaderPage(ReaderPage p) => PageData(
         index: p.index,
@@ -27,10 +29,23 @@ class PageData {
             .map((l) => LineData(l.start, l.end, l.height, l.paraStart))
             .toList(),
         runs: p.runs
-            .map((r) =>
-                RunData(r.line, r.x, r.baseline, r.fontSize, r.bold, r.italic, r.start, r.end))
+            .map((r) => RunData(r.line, r.x, r.baseline, r.fontSize, r.bold, r.italic,
+                r.underline, r.strikethrough, r.superscript, r.subscript, r.start, r.end))
+            .toList(),
+        images: p.images
+            .map((im) => ImageData(im.key, im.x, im.y, im.width, im.height))
             .toList(),
       );
+}
+
+/// 页内插图（资源 key → 宿主预先取好的字节）。
+class ImageData {
+  ImageData(this.key, this.x, this.y, this.width, this.height);
+  final String key;
+  final double x;
+  final double y;
+  final double width;
+  final double height;
 }
 
 class LineData {
@@ -42,7 +57,8 @@ class LineData {
 }
 
 class RunData {
-  RunData(this.line, this.x, this.baseline, this.fontSize, this.bold, this.italic, this.start,
+  RunData(this.line, this.x, this.baseline, this.fontSize, this.bold, this.italic,
+      this.underline, this.strikethrough, this.superscript, this.subscript, this.start,
       this.end);
   final int line;
   final double x;
@@ -50,6 +66,10 @@ class RunData {
   final double fontSize;
   final bool bold;
   final bool italic;
+  final bool underline;
+  final bool strikethrough;
+  final bool superscript;
+  final bool subscript;
 
   /// 章文本 UTF-8 字节偏移（进度真值坐标系）。
   final int start;

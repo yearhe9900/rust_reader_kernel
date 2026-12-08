@@ -7,13 +7,26 @@ use rrk_model::{
 #[test]
 fn layout_payload_survives_disk_cache() {
     // 造一个最小布局产物（用真实 Layouter 走一遍成本高，这里直接用模型层样例）
-    use rrk_model::{Block, Inline, LayoutPage, LineEntry, SemanticPos, StyleFlags, TextRun, TextRange};
+    use rrk_model::{
+        Block, Inline, LayoutPage, LineEntry, SemanticPos, StyleFlags, TextRange, TextRun,
+    };
     let pages = vec![LayoutPage {
         index: 0,
         chapter: 0,
-        start: SemanticPos { chapter: 0, char_offset: 0 },
-        end: SemanticPos { chapter: 0, char_offset: 42 },
-        lines: vec![LineEntry { start: 0, end: 42, height: 28.0, para_start: true }],
+        start: SemanticPos {
+            chapter: 0,
+            char_offset: 0,
+        },
+        end: SemanticPos {
+            chapter: 0,
+            char_offset: 42,
+        },
+        lines: vec![LineEntry {
+            start: 0,
+            end: 42,
+            height: 28.0,
+            para_start: true,
+        }],
         runs: vec![TextRun {
             line: 0,
             x: 0.0,
@@ -21,6 +34,10 @@ fn layout_payload_survives_disk_cache() {
             font_size: 18.0,
             bold: false,
             italic: false,
+            underline: false,
+            strikethrough: false,
+            superscript: false,
+            subscript: false,
             width: 42.0,
             range: (0, 42),
             clusters: vec![(0, 0.0), (42, 42.0)],
@@ -29,13 +46,25 @@ fn layout_payload_survives_disk_cache() {
         height: 842.0,
     }];
     let _ = (
-        ChapterContent { id: 0, text: "".into(), blocks: vec![], link_ranges: vec![] },
+        ChapterContent {
+            id: 0,
+            text: "".into(),
+            blocks: vec![],
+            link_ranges: vec![],
+        },
         Block::Divider,
-        Inline::Text { range: TextRange::new(0, 0), style: StyleFlags::default() },
+        Inline::Text {
+            range: TextRange::new(0, 0),
+            style: StyleFlags::default(),
+        },
     );
 
     let style = StyleSpec::default();
-    let vp = Viewport { width: 390.0, height: 842.0, dpr: 3.0 };
+    let vp = Viewport {
+        width: 390.0,
+        height: 842.0,
+        dpr: 3.0,
+    };
     let key = rrk_cache::CacheKey::new(
         0xABCDEF,
         style_hash(&style),

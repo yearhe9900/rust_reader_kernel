@@ -10,9 +10,9 @@ import 'reading_page.dart';
 
 /// Flutter 阅读页 demo。
 ///
-/// 能力：逐页阅读（几何自绘）/ 目录 / 字号字体切换（styleHash 精确失效）/
-/// 进度保存恢复（SemanticPos 真值）/ PDF 原版页位图模式（renderPage）/
-/// 三要素布局缓存（命中免排版）。
+/// 能力：逐页阅读（几何自绘 + 页内插图）/ 目录 / 字号字体切换（styleHash
+/// 精确失效）/ 进度保存恢复（SemanticPos 真值）/ 三要素布局缓存（命中免排版）。
+/// PDF 入口当前在核心里暂停（renderPage 代码保留，恢复注册后本页可复用）。
 void main() {
   runApp(const ReaderApp());
 }
@@ -55,6 +55,7 @@ class _ReaderHomePageState extends State<ReaderHomePage> with WidgetsBindingObse
   List<ChapterEntry> _chapters = [];
   int _chapterId = 0;
   List<PageData> _pages = [];
+  Map<String, Uint8List> _imageBytes = const {};
   String _chapterText = '';
   double _fontSize = 18;
   String _fontFamily = kFontOptions.values.first;
@@ -168,11 +169,24 @@ class _ReaderHomePageState extends State<ReaderHomePage> with WidgetsBindingObse
       ..setFontFamily(_fontFamily)
       ..setFontSize(_fontSize);
     final pages = book.pagesOf(_chapterId, _styleHandle, _viewportHandle);
+    // 页内插图：按 key 取原始字节（同一资源只取一次），交给 ReadingPage 贴图。
+    final imageBytes = <String, Uint8List>{};
+    for (final p in pages) {
+      for (final im in p.images) {
+        if (imageBytes.containsKey(im.key)) continue;
+        try {
+          imageBytes[im.key] = book.loadResource(im.key);
+        } catch (_) {
+          // 缺图不致命：跳过该图，正文继续显示。
+        }
+      }
+    }
     // 远跳预取：当前 + 相邻章（保护窗口）
     book.prefetch(_chapterId, _styleHandle, _viewportHandle);
     setState(() {
       _chapterText = content.text;
       _pages = pages.map(PageData.fromReaderPage).toList();
+      _imageBytes = imageBytes;
     });
     if (_controller.hasClients) {
       _controller.jumpToPage(0);
@@ -253,6 +267,7 @@ class _ReaderHomePageState extends State<ReaderHomePage> with WidgetsBindingObse
             pages: _pages,
             chapterText: _chapterText,
             fontFamily: _fontFamily,
+            imageBytes: _imageBytes,
             controller: _controller,
             onPageChanged: (i) {
               setState(() => _pageIndex = i);

@@ -15,7 +15,7 @@ pub mod layout;
 pub mod payload;
 pub use layout::{
     decode_pages, encode_pages, style_hash, viewport_hash, Align, LayoutPage, LineEntry,
-    PlacedImage, RenderResult, StyleSpec, TextRun, Viewport,
+    PagePadding, PlacedImage, RenderResult, StyleSpec, TextRun, Viewport,
 };
 
 // ---------------------------------------------------------------------------
@@ -201,6 +201,10 @@ pub struct StyleFlags(pub u8);
 impl StyleFlags {
     pub const BOLD: u8 = 1;
     pub const ITALIC: u8 = 2;
+    pub const UNDERLINE: u8 = 4;
+    pub const STRIKETHROUGH: u8 = 8;
+    pub const SUPERSCRIPT: u8 = 16;
+    pub const SUBSCRIPT: u8 = 32;
 
     pub fn is_bold(self) -> bool {
         self.0 & Self::BOLD != 0
@@ -208,6 +212,22 @@ impl StyleFlags {
 
     pub fn is_italic(self) -> bool {
         self.0 & Self::ITALIC != 0
+    }
+
+    pub fn is_underline(self) -> bool {
+        self.0 & Self::UNDERLINE != 0
+    }
+
+    pub fn is_strikethrough(self) -> bool {
+        self.0 & Self::STRIKETHROUGH != 0
+    }
+
+    pub fn is_superscript(self) -> bool {
+        self.0 & Self::SUPERSCRIPT != 0
+    }
+
+    pub fn is_subscript(self) -> bool {
+        self.0 & Self::SUBSCRIPT != 0
     }
 
     pub fn union(self, other: StyleFlags) -> StyleFlags {
@@ -219,8 +239,13 @@ impl StyleFlags {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inline {
     /// 文本切片引用（零拷贝）。
-    Text { range: TextRange, style: StyleFlags },
-    Image { key: ResourceKey },
+    Text {
+        range: TextRange,
+        style: StyleFlags,
+    },
+    Image {
+        key: ResourceKey,
+    },
 }
 
 impl Inline {
@@ -350,9 +375,18 @@ pub const INLINE_IMAGE_MARKER: char = '\u{FFFC}';
 /// 扁平块：块树降维后的宿主可直接消费形态（引用块摊平、分割线丢弃）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlainBlock {
-    Paragraph { text: String, role: ParagraphRole },
-    Heading { level: u8, text: String },
-    Image { key: ResourceKey, alt: Option<String> },
+    Paragraph {
+        text: String,
+        role: ParagraphRole,
+    },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Image {
+        key: ResourceKey,
+        alt: Option<String>,
+    },
 }
 
 impl PlainBlock {
@@ -460,7 +494,10 @@ fn flatten_impl(text: &str, blocks: &[Block], want_spans: bool) -> Vec<PlainText
                     let mut plain = String::new();
                     let spans = spans_of(text, inlines, &mut plain, want_spans);
                     out.push(PlainTextBlock {
-                        block: PlainBlock::Paragraph { text: plain, role: *role },
+                        block: PlainBlock::Paragraph {
+                            text: plain,
+                            role: *role,
+                        },
                         spans,
                     });
                 }
@@ -468,12 +505,18 @@ fn flatten_impl(text: &str, blocks: &[Block], want_spans: bool) -> Vec<PlainText
                     let mut plain = String::new();
                     let spans = spans_of(text, inlines, &mut plain, want_spans);
                     out.push(PlainTextBlock {
-                        block: PlainBlock::Heading { level: *level, text: plain },
+                        block: PlainBlock::Heading {
+                            level: *level,
+                            text: plain,
+                        },
                         spans,
                     });
                 }
                 Block::Image { key, alt, .. } => out.push(PlainTextBlock {
-                    block: PlainBlock::Image { key: key.clone(), alt: alt.clone() },
+                    block: PlainBlock::Image {
+                        key: key.clone(),
+                        alt: alt.clone(),
+                    },
                     spans: Vec::new(),
                 }),
                 Block::Quote { blocks } => walk(text, blocks, want_spans, out),
@@ -482,7 +525,12 @@ fn flatten_impl(text: &str, blocks: &[Block], want_spans: bool) -> Vec<PlainText
         }
     }
 
-    fn spans_of(text: &str, inlines: &[Inline], plain: &mut String, want_spans: bool) -> Vec<PlainSpan> {
+    fn spans_of(
+        text: &str,
+        inlines: &[Inline],
+        plain: &mut String,
+        want_spans: bool,
+    ) -> Vec<PlainSpan> {
         if !want_spans {
             // 纯文本路径：只拼 plain（含图片标记），不建 spans
             for i in inlines {
@@ -503,13 +551,19 @@ fn flatten_impl(text: &str, blocks: &[Block], want_spans: bool) -> Vec<PlainText
             match i {
                 Inline::Text { range, .. } => {
                     plain.push_str(range.slice(text));
-                    spans.push(PlainSpan { plain: TextRange::new(start, plain.len() as u32), src: Some(*range) });
+                    spans.push(PlainSpan {
+                        plain: TextRange::new(start, plain.len() as u32),
+                        src: Some(*range),
+                    });
                 }
                 Inline::Image { key } => {
                     plain.push(INLINE_IMAGE_MARKER);
                     plain.push_str(&key.0);
                     plain.push(INLINE_IMAGE_MARKER);
-                    spans.push(PlainSpan { plain: TextRange::new(start, plain.len() as u32), src: None });
+                    spans.push(PlainSpan {
+                        plain: TextRange::new(start, plain.len() as u32),
+                        src: None,
+                    });
                 }
             }
         }
@@ -527,7 +581,10 @@ fn flatten_impl(text: &str, blocks: &[Block], want_spans: bool) -> Vec<PlainText
 /// FFI 出口与 FRB/其它绑定的宿主桥都应消费本函数，不再各写一份映射。
 pub fn flatten_blocks(text: &str, blocks: &[Block]) -> Vec<PlainBlock> {
     // 不建 spans（旧实现先分配每块 spans 再整体丢弃）
-    flatten_impl(text, blocks, false).into_iter().map(|b| b.block).collect()
+    flatten_impl(text, blocks, false)
+        .into_iter()
+        .map(|b| b.block)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -548,9 +605,18 @@ pub enum TextPart {
 /// 块部件（与 `PlainBlock` 同构但**不含文本拷贝**，供跨 FFI 零冗余传输）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartBlock {
-    Heading { level: u8, parts: Vec<TextPart> },
-    Paragraph { role: ParagraphRole, parts: Vec<TextPart> },
-    Image { key: ResourceKey, alt: Option<String> },
+    Heading {
+        level: u8,
+        parts: Vec<TextPart>,
+    },
+    Paragraph {
+        role: ParagraphRole,
+        parts: Vec<TextPart>,
+    },
+    Image {
+        key: ResourceKey,
+        alt: Option<String>,
+    },
 }
 
 /// 块树 → 部件流。降维口径与 [`flatten_blocks`] 完全一致：
@@ -560,13 +626,22 @@ pub fn block_parts(blocks: &[Block]) -> Vec<PartBlock> {
         for b in blocks {
             match b {
                 Block::Paragraph { inlines, role } => {
-                    out.push(PartBlock::Paragraph { role: *role, parts: parts_of(inlines) });
+                    out.push(PartBlock::Paragraph {
+                        role: *role,
+                        parts: parts_of(inlines),
+                    });
                 }
                 Block::Heading { level, inlines } => {
-                    out.push(PartBlock::Heading { level: *level, parts: parts_of(inlines) });
+                    out.push(PartBlock::Heading {
+                        level: *level,
+                        parts: parts_of(inlines),
+                    });
                 }
                 Block::Image { key, alt, .. } => {
-                    out.push(PartBlock::Image { key: key.clone(), alt: alt.clone() });
+                    out.push(PartBlock::Image {
+                        key: key.clone(),
+                        alt: alt.clone(),
+                    });
                 }
                 Block::Quote { blocks } => walk(blocks, out),
                 Block::Divider => {}
@@ -689,7 +764,11 @@ pub struct RrkError {
 
 impl RrkError {
     pub fn new(kind: RrkErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), context: None }
+        Self {
+            kind,
+            message: message.into(),
+            context: None,
+        }
     }
 
     pub fn with_context(mut self, ctx: impl Into<String>) -> Self {
@@ -756,52 +835,119 @@ pub fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// 大文件稀疏指纹阈值：超过此大小只采样头/中/尾。
+pub const FINGERPRINT_SAMPLE_THRESHOLD: u64 = 4 * 1024 * 1024;
+/// 每个采样区间的大小（头/中/尾各一份）。
+pub const FINGERPRINT_SAMPLE: usize = 64 * 1024;
+
+/// 大文件稀疏指纹的采样区间（`(offset, len)`，按哈希顺序）。
+///
+/// 返回 `None` 表示文件不大，应走全量流式哈希。路径源与内存源必须使用同一
+/// 组区间，否则同一本书会得到不同缓存键。
+pub fn fingerprint_sample_ranges(total: u64) -> Option<[(u64, usize); 3]> {
+    if total <= FINGERPRINT_SAMPLE_THRESHOLD {
+        return None;
+    }
+    let sample = FINGERPRINT_SAMPLE as u64;
+    Some([
+        (0, FINGERPRINT_SAMPLE),
+        (total / 2 - sample / 2, FINGERPRINT_SAMPLE),
+        (total - sample, FINGERPRINT_SAMPLE),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 大文件稀疏指纹区间：阈值内不走采样，阈值外头/中/尾三段不越界。
+    #[test]
+    fn fingerprint_sample_ranges_are_in_bounds() {
+        assert!(fingerprint_sample_ranges(FINGERPRINT_SAMPLE_THRESHOLD).is_none());
+        let total = 5 * 1024 * 1024u64;
+        let ranges = fingerprint_sample_ranges(total).expect("大文件应采样");
+        assert_eq!(ranges[0], (0, FINGERPRINT_SAMPLE));
+        assert!(ranges.iter().all(|&(off, len)| off + len as u64 <= total));
+        assert!(ranges.windows(2).all(|w| w[0].0 < w[1].0), "区间应有序");
+    }
 
     /// 深审 C6：模型变体普查。新增 `Inline`/`Block` 变体会让 `variant_name`
     /// 的无通配 match 编译失败；本测试再钉住「每个变体至少被一条降维管线
     /// 消费」，防止新增变体被 `flatten_blocks` / `block_parts` 静默吞掉。
     #[test]
     fn every_model_variant_is_consumed_by_a_pipeline() {
-        let txt = Inline::Text { range: TextRange::new(0, 3), style: StyleFlags(0) };
-        let img = Inline::Image { key: ResourceKey("a.png".into()) };
+        let txt = Inline::Text {
+            range: TextRange::new(0, 3),
+            style: StyleFlags(0),
+        };
+        let img = Inline::Image {
+            key: ResourceKey("a.png".into()),
+        };
         let inline_variants = vec![txt.clone(), img.clone()];
         assert_eq!(
-            inline_variants.iter().map(|i| i.variant_name()).collect::<Vec<_>>(),
+            inline_variants
+                .iter()
+                .map(|i| i.variant_name())
+                .collect::<Vec<_>>(),
             vec!["Text", "Image"],
             "Inline 变体清单变了：同步 variant_name 与所有消费方的穷举分支"
         );
         for i in &inline_variants {
-            let para = Block::Paragraph { inlines: vec![i.clone()], role: ParagraphRole::FirstOfSection };
+            let para = Block::Paragraph {
+                inlines: vec![i.clone()],
+                role: ParagraphRole::FirstOfSection,
+            };
             let plain = flatten_blocks("abc", &[para.clone()]);
             assert_eq!(plain.len(), 1, "{} 应降维出一个块", i.variant_name());
             let text = match &plain[0] {
-                PlainBlock::Paragraph { text, .. } | PlainBlock::Heading { text, .. } => text.clone(),
+                PlainBlock::Paragraph { text, .. } | PlainBlock::Heading { text, .. } => {
+                    text.clone()
+                }
                 PlainBlock::Image { .. } => String::new(),
             };
-            assert!(!text.is_empty(), "{} 变体被降维管线静默丢弃", i.variant_name());
+            assert!(
+                !text.is_empty(),
+                "{} 变体被降维管线静默丢弃",
+                i.variant_name()
+            );
             let parts = block_parts(&[para]);
             assert_eq!(parts.len(), 1);
             let n = match &parts[0] {
-                PartBlock::Paragraph { parts, .. } | PartBlock::Heading { parts, .. } => parts.len(),
+                PartBlock::Paragraph { parts, .. } | PartBlock::Heading { parts, .. } => {
+                    parts.len()
+                }
                 PartBlock::Image { .. } => 1,
             };
             assert!(n > 0, "{} 变体在部件流里丢失", i.variant_name());
         }
 
         let block_variants = vec![
-            Block::Heading { level: 1, inlines: vec![txt.clone()] },
-            Block::Paragraph { inlines: vec![txt.clone()], role: ParagraphRole::FirstOfSection },
-            Block::Image { key: ResourceKey("b.jpg".into()), alt: None, size_hint: None },
+            Block::Heading {
+                level: 1,
+                inlines: vec![txt.clone()],
+            },
+            Block::Paragraph {
+                inlines: vec![txt.clone()],
+                role: ParagraphRole::FirstOfSection,
+            },
+            Block::Image {
+                key: ResourceKey("b.jpg".into()),
+                alt: None,
+                size_hint: None,
+            },
             Block::Quote {
-                blocks: vec![Block::Paragraph { inlines: vec![txt.clone()], role: ParagraphRole::FirstOfSection }],
+                blocks: vec![Block::Paragraph {
+                    inlines: vec![txt.clone()],
+                    role: ParagraphRole::FirstOfSection,
+                }],
             },
             Block::Divider,
         ];
         assert_eq!(
-            block_variants.iter().map(|b| b.variant_name()).collect::<Vec<_>>(),
+            block_variants
+                .iter()
+                .map(|b| b.variant_name())
+                .collect::<Vec<_>>(),
             vec!["Heading", "Paragraph", "Image", "Quote", "Divider"],
             "Block 变体清单变了：同步 variant_name 与所有消费方的穷举分支"
         );
@@ -826,19 +972,35 @@ mod tests {
     /// 部件流口径与 flatten_blocks 逐字节一致（blocks JSON v9 的契约钉子）。
     #[test]
     fn block_parts_reconstruct_flatten_text() {
-        let text: Arc<str> =
-            "开头引用内文￼图1￼结尾第二段粗体。".into();
-        let img = |k: &str| Inline::Image { key: ResourceKey(k.to_string()) };
+        let text: Arc<str> = "开头引用内文￼图1￼结尾第二段粗体。".into();
+        let img = |k: &str| Inline::Image {
+            key: ResourceKey(k.to_string()),
+        };
         let txt = |s: u32, e: u32| Inline::Text {
             range: TextRange::new(s, e),
             style: StyleFlags(0),
         };
         let blocks = vec![
-            Block::Paragraph { inlines: vec![txt(0, 9), img("a.png"), txt(9, 15)], role: ParagraphRole::FirstOfSection },
-            Block::Quote { blocks: vec![Block::Paragraph { inlines: vec![txt(0, 6)], role: ParagraphRole::Body }] },
+            Block::Paragraph {
+                inlines: vec![txt(0, 9), img("a.png"), txt(9, 15)],
+                role: ParagraphRole::FirstOfSection,
+            },
+            Block::Quote {
+                blocks: vec![Block::Paragraph {
+                    inlines: vec![txt(0, 6)],
+                    role: ParagraphRole::Body,
+                }],
+            },
             Block::Divider,
-            Block::Heading { level: 2, inlines: vec![txt(9, 12)] },
-            Block::Image { key: ResourceKey("b.jpg".into()), alt: Some("图2".into()), size_hint: None },
+            Block::Heading {
+                level: 2,
+                inlines: vec![txt(9, 12)],
+            },
+            Block::Image {
+                key: ResourceKey("b.jpg".into()),
+                alt: Some("图2".into()),
+                size_hint: None,
+            },
         ];
         let plain = flatten_blocks(&text, &blocks);
         let parts = block_parts(&blocks);
@@ -846,14 +1008,20 @@ mod tests {
         for (p, b) in parts.iter().zip(plain.iter()) {
             let rebuilt = match (p, b) {
                 (
-                    PartBlock::Paragraph { role: pr, parts: pp },
+                    PartBlock::Paragraph {
+                        role: pr,
+                        parts: pp,
+                    },
                     PlainBlock::Paragraph { role: br, .. },
                 ) => {
                     assert_eq!(pr, br);
                     rebuild(&text, pp)
                 }
                 (
-                    PartBlock::Heading { level: pl, parts: pp },
+                    PartBlock::Heading {
+                        level: pl,
+                        parts: pp,
+                    },
                     PlainBlock::Heading { level: bl, .. },
                 ) => {
                     assert_eq!(pl, bl);
@@ -915,9 +1083,17 @@ mod tests {
         let text: Arc<str> = Arc::from("标题正文尾巴"); // 标0 题3 正6 文9 尾12 巴15
         let blocks = vec![Block::Paragraph {
             inlines: vec![
-                Inline::Text { range: TextRange::new(0, 6), style: StyleFlags(0) },
-                Inline::Image { key: ResourceKey("img1.png".into()) },
-                Inline::Text { range: TextRange::new(6, 18), style: StyleFlags(0) },
+                Inline::Text {
+                    range: TextRange::new(0, 6),
+                    style: StyleFlags(0),
+                },
+                Inline::Image {
+                    key: ResourceKey("img1.png".into()),
+                },
+                Inline::Text {
+                    range: TextRange::new(6, 18),
+                    style: StyleFlags(0),
+                },
             ],
             role: ParagraphRole::Body,
         }];
@@ -947,16 +1123,30 @@ mod tests {
         use std::sync::Arc;
         let text: Arc<str> = Arc::from("标题正文尾巴");
         let para_inlines = vec![
-            Inline::Text { range: TextRange::new(0, 12), style: StyleFlags(0) },
-            Inline::Image { key: ResourceKey("img1.png".into()) },
-            Inline::Text { range: TextRange::new(12, 18), style: StyleFlags(0) },
+            Inline::Text {
+                range: TextRange::new(0, 12),
+                style: StyleFlags(0),
+            },
+            Inline::Image {
+                key: ResourceKey("img1.png".into()),
+            },
+            Inline::Text {
+                range: TextRange::new(12, 18),
+                style: StyleFlags(0),
+            },
         ];
         let blocks = vec![
             Block::Heading {
                 level: 2,
-                inlines: vec![Inline::Text { range: TextRange::new(0, 6), style: StyleFlags(0) }],
+                inlines: vec![Inline::Text {
+                    range: TextRange::new(0, 6),
+                    style: StyleFlags(0),
+                }],
             },
-            Block::Paragraph { inlines: para_inlines, role: ParagraphRole::Body },
+            Block::Paragraph {
+                inlines: para_inlines,
+                role: ParagraphRole::Body,
+            },
             Block::Quote {
                 blocks: vec![Block::Paragraph {
                     inlines: vec![Inline::Text {

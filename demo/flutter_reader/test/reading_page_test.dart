@@ -16,9 +16,11 @@ void main() {
           LineData(18, text.length * 3, 28, false),
         ],
         runs: [
-          RunData(0, 0, 22, 24, true, false, 0, 18),
-          RunData(1, 0, 50, 18, false, false, 18, text.length * 3),
+          RunData(0, 0, 22, 24, true, false, false, false, false, false, 0, 18),
+          RunData(1, 0, 50, 18, false, false, false, false, false, false, 18,
+              text.length * 3),
         ],
+        images: const [],
       );
 
   testWidgets('阅读页渲染 run 文本并支持点按翻页', (tester) async {
@@ -43,7 +45,9 @@ void main() {
     expect(find.byType(CustomPaint), findsWidgets);
 
     // run 文本切片正确（Canvas 自绘不可被 finder 检索，走语义/纯函数双验）
-    expect(runText(text, RunData(0, 0, 22, 24, true, false, 0, 18)), '第一章 测试\n这');
+    expect(
+        runText(text, RunData(0, 0, 22, 24, true, false, false, false, false, false, 0, 18)),
+        '第一章 测试\n这');
 
     // 点按热区
     await tester.tap(find.byKey(const Key('tap-next')));

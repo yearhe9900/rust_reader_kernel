@@ -33,7 +33,7 @@ check() {
   fi
 }
 
-echo "ABI 一致性（基准：Rust RRK_ABI_VERSION = $rust）"
+echo "ABI 一致性（基准：Rust RRK_ABI_VERSION = ${rust}）"
 printf '  %-26s %s\n' 'Rust RRK_ABI_VERSION' "$rust"
 check 'Dart kRrkAbiVersion' \
   "$(num bindings/dart/rrk_reader/lib/rrk_reader.dart '^const int kRrkAbiVersion = ([0-9]+);.*')"
@@ -43,4 +43,4 @@ check 'CHANGELOG 当前版本' \
   "$(num CHANGELOG.md '^\*\*ABI [0-9]+ [^0-9]*([0-9]+)\*\*.*')"
 check 'ROADMAP 已落地标题' \
   "$(num docs/ROADMAP.md '^## .*ABI ([0-9]+).*')"
-echo "ABI 一致性 OK（$rust）"
+echo "ABI 一致性 OK（${rust}）"

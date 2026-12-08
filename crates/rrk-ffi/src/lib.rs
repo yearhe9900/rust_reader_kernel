@@ -13,7 +13,10 @@
 // 红线（panic 不穿 C ABI）：生产代码禁 `unwrap`/`expect`/`panic!`，所有出口
 // 一律 `guard`/`guard_val` 兜底。机器门禁双保险：
 // 1. clippy deny（测试目标除外）；2. 源码扫描测试 `every_ffi_export_is_guarded`。
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -45,13 +48,44 @@ use rrk_model::{
 /// v11 = `rrk_layout_cancel_book`（按书取消在飞排版；并发契约加固：per-request
 ///       取消令牌、句柄 generation 防 ABA、锁中毒自恢复、重活出锁）；
 /// v12 = `rrk_open_bytes`（内存开书）/ `rrk_open_index_cache_configure`
-///       （open 索引缓存独立开关）/ `rrk_cache_set_disk_limit`（磁盘配额）。
-pub const RRK_ABI_VERSION: u32 = 13;
+///       （open 索引缓存独立开关）/ `rrk_cache_set_disk_limit`（磁盘配额）；
+/// v13 = 排版参数句柄化（`rrk_style_*` / `rrk_viewport_*`，四个排版出口
+///       只接 style/viewport 句柄）+ blocks JSON 增语义角色；
+/// v14 = 样式扩展（段落间距/字间距/页边距 setter）+ 字体字节注册 +
+///       选区矩形 `rrk_rects_for_range` + hit_test 增 link/image 命中 +
+///       pages JSON 增 images / 行内样式位。
+pub const RRK_ABI_VERSION: u32 = 14;
 
 /// panic 被捕获时的错误码。
 pub const ERR_PANIC: u32 = 2001;
 
 static KERNEL: Mutex<Option<Kernel>> = Mutex::new(None);
+static REGISTERED_FONTS: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+fn registered_fonts_list() -> &'static Mutex<Vec<Vec<u8>>> {
+    REGISTERED_FONTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn layout_pool() -> &'static [Mutex<Option<rrk_layout::Layouter>>] {
+    static POOL: OnceLock<Vec<Mutex<Option<rrk_layout::Layouter>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(4);
+        (0..n).map(|_| Mutex::new(None)).collect()
+    })
+}
+
+fn new_layouter_with_fonts() -> rrk_layout::Layouter {
+    let mut l = rrk_layout::Layouter::new();
+    let fonts = lock_recover(registered_fonts_list());
+    for f in fonts.iter() {
+        l.register_font_bytes(f.clone());
+    }
+    l
+}
+
 /// 排版器池（ROADMAP：多窗口并行排版）：每台独立 parley FontContext，
 /// 惰性创建（每台 FontContext 数 MB，不预热）；池大小 = min(可用并行度, 4)。
 ///
@@ -59,12 +93,8 @@ static KERNEL: Mutex<Option<Kernel>> = Mutex::new(None);
 /// 两个请求落到同槽仍串行。现在从轮转起点开始 `try_lock` 找空闲槽，
 /// 全忙才回退到起点排队（不自旋、不饿死；起点每次推进避免固定抢 0 号）。
 fn acquire_layouter() -> MutexGuard<'static, Option<rrk_layout::Layouter>> {
-    static POOL: OnceLock<Vec<Mutex<Option<rrk_layout::Layouter>>>> = OnceLock::new();
     static RR: AtomicUsize = AtomicUsize::new(0);
-    let pool: &'static [Mutex<Option<rrk_layout::Layouter>>] = POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-        (0..n).map(|_| Mutex::new(None)).collect()
-    });
+    let pool = layout_pool();
     let start = RR.fetch_add(1, Ordering::Relaxed) % pool.len();
     acquire_free_slot(pool, start)
 }
@@ -339,7 +369,10 @@ fn links_json(links: &[LinkRange]) -> Vec<u8> {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format!("{{\"start\":{},\"end\":{},\"href\":", l.range.start, l.range.end));
+        s.push_str(&format!(
+            "{{\"start\":{},\"end\":{},\"href\":",
+            l.range.start, l.range.end
+        ));
         json_str(&l.href, &mut s);
         s.push('}');
     }
@@ -411,10 +444,7 @@ fn chapters_json(entries: &[ChapterEntry]) -> Vec<u8> {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format!(
-            "{{\"id\":{},\"title\":",
-            e.id
-        ));
+        s.push_str(&format!("{{\"id\":{},\"title\":", e.id));
         match &e.title {
             Some(t) => json_str(t, &mut s),
             None => s.push_str("null"),
@@ -523,14 +553,13 @@ fn open_source(src: rrk_format::ContentSource) -> u64 {
         Err(_) => return 0,
     };
     let idx = OpenIndexStore::new(store);
-    let book: Arc<dyn rrk_format::BookSource> =
-        match shared_registry().open_cached(&src, &idx) {
-            Ok(b) => Arc::from(b),
-            Err(e) => {
-                set_kind(e);
-                return 0;
-            }
-        };
+    let book: Arc<dyn rrk_format::BookSource> = match shared_registry().open_cached(&src, &idx) {
+        Ok(b) => Arc::from(b),
+        Err(e) => {
+            set_kind(e);
+            return 0;
+        }
+    };
     match with_kernel(|k| Ok(k.register_book(book, idx.hits(), idx.misses()))) {
         Ok(h) => h,
         Err(_) => 0,
@@ -549,7 +578,10 @@ pub unsafe extern "C" fn rrk_open(path: *const u8, path_len: usize) -> u64 {
         let path = match std::str::from_utf8(bytes) {
             Ok(s) => s.to_string(),
             Err(e) => {
-                set_last_error(RrkErrorKind::InvalidParam.code(), format!("路径非 UTF-8: {e}"));
+                set_last_error(
+                    RrkErrorKind::InvalidParam.code(),
+                    format!("路径非 UTF-8: {e}"),
+                );
                 return 0;
             }
         };
@@ -585,7 +617,10 @@ pub unsafe extern "C" fn rrk_open_bytes(
             match std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)) {
                 Ok(s) => Some(s.to_string()),
                 Err(e) => {
-                    set_last_error(RrkErrorKind::InvalidParam.code(), format!("书名非 UTF-8: {e}"));
+                    set_last_error(
+                        RrkErrorKind::InvalidParam.code(),
+                        format!("书名非 UTF-8: {e}"),
+                    );
                     return 0;
                 }
             }
@@ -689,7 +724,10 @@ pub unsafe extern "C" fn rrk_load_chapter(
             Some(c) => c,
             None => {
                 let content = book.load_chapter(chapter_id).map_err(set_kind)?;
-                with_kernel(|k| Ok(k.chapter_store(key, &content)))?;
+                with_kernel(|k| {
+                    k.chapter_store(key, &content);
+                    Ok(())
+                })?;
                 content
             }
         };
@@ -776,7 +814,10 @@ mod tests {
         ];
         let json = String::from_utf8(blocks_json(&text, &blocks)).unwrap();
         assert!(json.contains("\"type\":\"p\""), "引用应摊平成段落: {json}");
-        assert!(!json.contains("quote") && !json.contains("\"hr\""), "不应残留结构标记: {json}");
+        assert!(
+            !json.contains("quote") && !json.contains("\"hr\""),
+            "不应残留结构标记: {json}"
+        );
     }
 
     #[test]
@@ -804,7 +845,10 @@ mod tests {
         assert_eq!(h, 0);
         let c1 = rrk_last_error_code();
         assert!(c1 != 0, "失败后应有错误码");
-        assert!((1001..=1999).contains(&c1), "应是 RrkErrorKind 稳定码: {c1}");
+        assert!(
+            (1001..=1999).contains(&c1),
+            "应是 RrkErrorKind 稳定码: {c1}"
+        );
         // 空指针参数 → InvalidParam（1004）
         let mut n = 0usize;
         let rc = unsafe { rrk_meta_json(0, std::ptr::null_mut(), &mut n) };
@@ -828,7 +872,8 @@ mod tests {
     #[test]
     fn poison_must_not_paralyze_engine() {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = with_kernel(|_k| -> Result<(), u32> { panic!("复现：内核闭包内 panic") });
+            let _ =
+                with_kernel(|_k| -> Result<(), u32> { panic!("复现：内核闭包内 panic") });
         }));
         assert!(r.is_err(), "预期 panic 被测试内 catch_unwind 看到");
         let ok = with_kernel(|_k| Ok(7u32));
@@ -851,7 +896,10 @@ mod tests {
         let a = LayoutRun::begin(1);
         let _b = LayoutRun::begin(2); // B 启动（登记）
         rrk_layout_cancel(); // 宿主取消全部
-        assert!(a.token.load(Ordering::Relaxed), "A 的取消不得被 B 的启动吞掉");
+        assert!(
+            a.token.load(Ordering::Relaxed),
+            "A 的取消不得被 B 的启动吞掉"
+        );
         assert!(_b.token.load(Ordering::Relaxed), "B 也应在取消范围内");
     }
 
@@ -863,8 +911,14 @@ mod tests {
         let a = LayoutRun::begin(11);
         let b = LayoutRun::begin(22);
         assert_eq!(rrk_layout_cancel_book(11), 0);
-        assert!(a.token.load(Ordering::Relaxed), "cancel_book(11) 必须取消 A");
-        assert!(!b.token.load(Ordering::Relaxed), "cancel_book(11) 不得误杀他书布局");
+        assert!(
+            a.token.load(Ordering::Relaxed),
+            "cancel_book(11) 必须取消 A"
+        );
+        assert!(
+            !b.token.load(Ordering::Relaxed),
+            "cancel_book(11) 不得误杀他书布局"
+        );
     }
 
     /// 回归 §三（hit_test 精度）：定位数学纯函数——查页内 cluster 边界表，
@@ -878,9 +932,51 @@ mod tests {
         // ASCII 30 字节、每 10 字节一个 cluster（x 间隔 10px）
         let ascii_clusters: Vec<(u32, f32)> = (0..30).step_by(10).map(|i| (i, i as f32)).collect();
         let runs = vec![
-            TextRun { line: 0, x: 0.0, baseline: 0.0, font_size: 16.0, bold: false, italic: false, width: 100.0, range: (0, 30), clusters: ascii_clusters.clone() },
-            TextRun { line: 0, x: 100.0, baseline: 0.0, font_size: 16.0, bold: true, italic: false, width: 50.0, range: (30, 60), clusters: vec![(30, 0.0), (45, 25.0), (60, 50.0)] },
-            TextRun { line: 1, x: 0.0, baseline: 0.0, font_size: 16.0, bold: false, italic: false, width: 100.0, range: (60, 90), clusters: vec![] },
+            TextRun {
+                line: 0,
+                x: 0.0,
+                baseline: 0.0,
+                font_size: 16.0,
+                bold: false,
+                italic: false,
+                underline: false,
+                strikethrough: false,
+                superscript: false,
+                subscript: false,
+                width: 100.0,
+                range: (0, 30),
+                clusters: ascii_clusters.clone(),
+            },
+            TextRun {
+                line: 0,
+                x: 100.0,
+                baseline: 0.0,
+                font_size: 16.0,
+                bold: true,
+                italic: false,
+                underline: false,
+                strikethrough: false,
+                superscript: false,
+                subscript: false,
+                width: 50.0,
+                range: (30, 60),
+                clusters: vec![(30, 0.0), (45, 25.0), (60, 50.0)],
+            },
+            TextRun {
+                line: 1,
+                x: 0.0,
+                baseline: 0.0,
+                font_size: 16.0,
+                bold: false,
+                italic: false,
+                underline: false,
+                strikethrough: false,
+                superscript: false,
+                subscript: false,
+                width: 100.0,
+                range: (60, 90),
+                clusters: vec![],
+            },
         ];
         let line0 = (0, 60);
         // run 内：x=55 → 最后一个 cx<=55 的 cluster 是 (20, 50) → 偏移 20
@@ -891,7 +987,21 @@ mod tests {
         assert_eq!(run_offset_at(-5.0, &runs, 0, line0), 0);
         assert_eq!(run_offset_at(9999.0, &runs, 0, line0), 60);
         // 无 cluster 表（防御性路径）：退化为 run 起点，不 panic 不越界
-        let w0 = vec![TextRun { line: 0, x: 0.0, baseline: 0.0, font_size: 16.0, bold: false, italic: false, width: 0.0, range: (0, 30), clusters: vec![] }];
+        let w0 = vec![TextRun {
+            line: 0,
+            x: 0.0,
+            baseline: 0.0,
+            font_size: 16.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            superscript: false,
+            subscript: false,
+            width: 0.0,
+            range: (0, 30),
+            clusters: vec![],
+        }];
         assert_eq!(run_offset_at(15.0, &w0, 0, (0, 30)), 0);
     }
 
@@ -906,8 +1016,19 @@ mod tests {
         // cluster 表：每个汉字一个边界（偏移 i*3，x = i*9，即每字 9px 宽）
         let clusters: Vec<(u32, f32)> = (0..10).map(|i| (i as u32 * 3, i as f32 * 9.0)).collect();
         let runs = vec![TextRun {
-            line: 0, x: 0.0, baseline: 0.0, font_size: 16.0, bold: false,
-            italic: false, width: 90.0, range: (0, 30), clusters: clusters.clone(),
+            line: 0,
+            x: 0.0,
+            baseline: 0.0,
+            font_size: 16.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            superscript: false,
+            subscript: false,
+            width: 90.0,
+            range: (0, 30),
+            clusters: clusters.clone(),
         }];
         // x=15 落在第 2 个字内（x 9..18）→ 落点左侧最近的合法边界 = 偏移 3
         assert_eq!(run_offset_at(15.0, &runs, 0, (0, 30)), 3);
@@ -921,13 +1042,101 @@ mod tests {
         assert_eq!(emoji.len(), 20);
         let eclusters: Vec<(u32, f32)> = (0..5).map(|i| (i as u32 * 4, i as f32 * 20.0)).collect();
         let eruns = vec![TextRun {
-            line: 0, x: 0.0, baseline: 0.0, font_size: 16.0, bold: false,
-            italic: false, width: 100.0, range: (0, 20), clusters: eclusters,
+            line: 0,
+            x: 0.0,
+            baseline: 0.0,
+            font_size: 16.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            superscript: false,
+            subscript: false,
+            width: 100.0,
+            range: (0, 20),
+            clusters: eclusters,
         }];
         for x in [1.0, 13.0, 27.0, 51.0, 77.0, 99.0] {
             let off = run_offset_at(x, &eruns, 0, (0, 20));
-            assert!(emoji.is_char_boundary(off as usize), "x={x} → {off} 非字符边界");
+            assert!(
+                emoji.is_char_boundary(off as usize),
+                "x={x} → {off} 非字符边界"
+            );
         }
+    }
+
+    /// ABI 14：字体字节注册——非法字节报错，合法字体成功并进入排版器池。
+    #[test]
+    fn register_font_bytes_validates_input() {
+        let junk = [0u8; 32];
+        assert_ne!(
+            unsafe { rrk_register_font_bytes(junk.as_ptr(), junk.len()) },
+            0,
+            "非法字体字节应失败"
+        );
+        let font = include_bytes!("../../rrk-layout/tests/fonts/RRKGoldenSans.otf");
+        assert_eq!(
+            unsafe { rrk_register_font_bytes(font.as_ptr(), font.len()) },
+            0,
+            "合法字体应注册成功"
+        );
+    }
+
+    /// ABI 14：选区矩形按 cluster 边界裁剪，并叠加页内 padding。
+    #[test]
+    fn rects_for_range_uses_cluster_edges_and_padding() {
+        use rrk_model::{LayoutPage, LineEntry, SemanticPos, TextRun};
+        let page = LayoutPage {
+            index: 0,
+            chapter: 0,
+            start: SemanticPos {
+                chapter: 0,
+                char_offset: 0,
+            },
+            end: SemanticPos {
+                chapter: 0,
+                char_offset: 10,
+            },
+            lines: vec![LineEntry {
+                start: 0,
+                end: 10,
+                height: 20.0,
+                para_start: true,
+            }],
+            runs: vec![TextRun {
+                line: 0,
+                x: 10.0,
+                baseline: 30.0,
+                font_size: 16.0,
+                bold: false,
+                italic: false,
+                underline: false,
+                strikethrough: false,
+                superscript: false,
+                subscript: false,
+                width: 90.0,
+                range: (0, 10),
+                clusters: vec![(0, 0.0), (5, 45.0), (10, 90.0)],
+            }],
+            images: vec![],
+            height: 100.0,
+        };
+        // 前半段：cluster 0..5 → x=10, w=45；行顶 = padding.top
+        let r = rects_for_range_on_page(&page, 0, 5, 12.0);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0], (10.0, 12.0, 45.0, 20.0, 0));
+        // 后半段：cluster 5..10 → x=55, w=45
+        let r = rects_for_range_on_page(&page, 5, 10, 0.0);
+        assert_eq!(r[0], (55.0, 0.0, 45.0, 20.0, 0));
+        // 起点落在 cluster 内部（6 在 5..10）→ 从该 cluster 起点开始，
+        // 不得把前面的 cluster 一并涂上。
+        let r = rects_for_range_on_page(&page, 6, 7, 0.0);
+        assert_eq!(r[0], (55.0, 0.0, 45.0, 20.0, 0));
+        // 反向区间自动纠正；跨整行 → 整个 run 宽度
+        let r = rects_for_range_on_page(&page, 10, 0, 0.0);
+        assert_eq!(r[0], (10.0, 0.0, 90.0, 20.0, 0));
+        // 空区间 → 无矩形
+        assert!(rects_for_range_on_page(&page, 5, 5, 0.0).is_empty());
     }
 
     /// 回归（深审 B2，ABI 13）：样式/视口句柄——
@@ -948,11 +1157,26 @@ mod tests {
         assert_eq!(rrk_style_set_line_height(h, 2.0), 0);
         assert_eq!(rrk_style_set_para_indent_em(h, 0.0), 0);
         assert_eq!(rrk_style_set_align(h, 3), 0);
+        // ABI 14：间距/边距 setter
+        assert_eq!(rrk_style_set_para_spacing_em(h, 0.8), 0);
+        assert_eq!(rrk_style_set_letter_spacing(h, 1.5), 0);
+        assert_eq!(rrk_style_set_page_padding(h, 16.0, 24.0, 16.0, 32.0), 0);
         let spec = style_spec_of(h).expect("句柄应仍有效");
         assert_eq!(spec.font_size, 24.0);
         assert_eq!(spec.line_height, 2.0);
         assert_eq!(spec.para_indent_em, 0.0);
         assert_eq!(spec.align, rrk_model::Align::Justify);
+        assert_eq!(spec.para_spacing_em, 0.8);
+        assert_eq!(spec.letter_spacing, 1.5);
+        assert_eq!(
+            spec.page_padding,
+            rrk_model::PagePadding {
+                left: 16.0,
+                top: 24.0,
+                right: 16.0,
+                bottom: 32.0
+            }
+        );
 
         // 视口句柄：创建 → 改尺寸/dpr
         let v = rrk_viewport_create(390.0, 842.0, 3.0);
@@ -1080,7 +1304,10 @@ mod tests {
         let all_ok = t.join().unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(all_ok, "复现载体（临时大书）必须能打开");
-        assert!(got, "rrk_open 重活期间内核锁被长期占用：其它 FFI 调用（含 cancel）全被阻塞");
+        assert!(
+            got,
+            "rrk_open 重活期间内核锁被长期占用：其它 FFI 调用（含 cancel）全被阻塞"
+        );
     }
 
     /// 复现 §二.4（载章）：rrk_load_chapter（inflate+清洗+分块+JSON）不得全程持锁。
@@ -1140,9 +1367,8 @@ mod tests {
             let mut p = std::ptr::null_mut::<u8>();
             let mut n = 0usize;
             assert_eq!(unsafe { f(h, &mut p, &mut n) }, 0);
-            let s = unsafe {
-                String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned()
-            };
+            let s =
+                unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned() };
             unsafe { rrk_buf_free(p, n) };
             s
         }
@@ -1156,17 +1382,23 @@ mod tests {
 
         let h_path = unsafe { rrk_open(path_bytes.as_ptr(), path_bytes.len()) };
         let h_bytes = unsafe {
-            rrk_open_bytes(data.as_ptr(), data.len(), name_bytes.as_ptr(), name_bytes.len())
+            rrk_open_bytes(
+                data.as_ptr(),
+                data.len(),
+                name_bytes.as_ptr(),
+                name_bytes.len(),
+            )
         };
         assert_ne!(h_path, 0, "路径开书应成功");
         assert_ne!(h_bytes, 0, "内存开书应成功");
         assert_ne!(h_path, h_bytes, "两次 open 应拿到不同句柄");
         assert_eq!(query(rrk_meta_json, h_path), query(rrk_meta_json, h_bytes));
-        assert_eq!(query(rrk_chapters_json, h_path), query(rrk_chapters_json, h_bytes));
+        assert_eq!(
+            query(rrk_chapters_json, h_path),
+            query(rrk_chapters_json, h_bytes)
+        );
 
-        let h_noname = unsafe {
-            rrk_open_bytes(data.as_ptr(), data.len(), std::ptr::null(), 0)
-        };
+        let h_noname = unsafe { rrk_open_bytes(data.as_ptr(), data.len(), std::ptr::null(), 0) };
         assert_ne!(h_noname, 0, "name 可省略（TXT 靠内容嗅探）");
         rrk_close(h_path);
         rrk_close(h_bytes);
@@ -1227,7 +1459,10 @@ mod tests {
                 .strip_prefix("pub unsafe extern \"C\" fn ")
                 .or_else(|| line.strip_prefix("pub extern \"C\" fn "));
             let Some(sig) = sig else { continue };
-            let name = sig.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+            let name = sig
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
             seen.push(name);
             // 函数体 = 签名行起到首个顶格收尾括号（rustfmt 形态）为止
             let body: Vec<&str> = src.lines().skip(i).take_while(|l| *l != "}").collect();
@@ -1242,11 +1477,16 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked >= 40, "C ABI 导出扫描数异常（解析失效？）: {checked}");
-        assert!(seen.contains(&"rrk_open") && seen.contains(&"rrk_buf_free"), "关键出口未扫到");
+        assert!(
+            checked >= 40,
+            "C ABI 导出扫描数异常（解析失效？）: {checked}"
+        );
+        assert!(
+            seen.contains(&"rrk_open") && seen.contains(&"rrk_buf_free"),
+            "关键出口未扫到"
+        );
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // 排版出口（P1）：pagesOf / renderPage
@@ -1269,7 +1509,11 @@ fn pages_to_json(pages: &[rrk_model::LayoutPage]) -> Vec<u8> {
             if j > 0 {
                 s.push(',');
             }
-            let _ = write!(s, "{{\"s\":{},\"e\":{},\"h\":{},\"p\":{}}}", l.start, l.end, l.height, l.para_start);
+            let _ = write!(
+                s,
+                "{{\"s\":{},\"e\":{},\"h\":{},\"p\":{}}}",
+                l.start, l.end, l.height, l.para_start
+            );
         }
         s.push_str("],\"runs\":[");
         for (j, r) in p.runs.iter().enumerate() {
@@ -1278,8 +1522,33 @@ fn pages_to_json(pages: &[rrk_model::LayoutPage]) -> Vec<u8> {
             }
             let _ = write!(
                 s,
-                "{{\"l\":{},\"x\":{},\"y\":{},\"fs\":{},\"b\":{},\"i\":{},\"s\":{},\"e\":{}}}",
-                r.line, r.x, r.baseline, r.font_size, r.bold, r.italic, r.range.0, r.range.1
+                "{{\"l\":{},\"x\":{},\"y\":{},\"w\":{},\"fs\":{},\"b\":{},\"i\":{},\"u\":{},\"st\":{},\"sup\":{},\"sub\":{},\"s\":{},\"e\":{}}}",
+                r.line,
+                r.x,
+                r.baseline,
+                r.width,
+                r.font_size,
+                r.bold,
+                r.italic,
+                r.underline,
+                r.strikethrough,
+                r.superscript,
+                r.subscript,
+                r.range.0,
+                r.range.1
+            );
+        }
+        s.push_str("],\"images\":[");
+        for (j, im) in p.images.iter().enumerate() {
+            if j > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"key\":");
+            json_str(&im.key.0, &mut s);
+            let _ = write!(
+                s,
+                ",\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                im.x, im.y, im.w, im.h
             );
         }
         s.push_str("]}");
@@ -1287,7 +1556,6 @@ fn pages_to_json(pages: &[rrk_model::LayoutPage]) -> Vec<u8> {
     s.push(']');
     s.into_bytes()
 }
-
 
 /// 整页栅格化（PDF 原版页，模式 B）→ RGBA 缓冲 + 尺寸。0 = 成功。
 #[no_mangle]
@@ -1305,8 +1573,15 @@ pub unsafe extern "C" fn rrk_render_page(
             return Err(set_kind(RrkError::invalid("空指针")));
         }
         let book = with_kernel(|k| k.book_arc(handle).map_err(set_kind))?;
-        match book.render_page(page_index, target_width).map_err(set_kind)? {
-            rrk_model::RenderResult::Bitmap { width, height, rgba } => {
+        match book
+            .render_page(page_index, target_width)
+            .map_err(set_kind)?
+        {
+            rrk_model::RenderResult::Bitmap {
+                width,
+                height,
+                rgba,
+            } => {
                 *out_w = width;
                 *out_h = height;
                 write_buf(rgba, out_ptr, out_len);
@@ -1317,15 +1592,16 @@ pub unsafe extern "C" fn rrk_render_page(
     })
 }
 
-
 /// 书类型：0=Text 1=ImageGallery 2=Paged；非法句柄返回 u32::MAX。
 #[no_mangle]
 pub unsafe extern "C" fn rrk_book_kind(handle: BookHandle) -> u32 {
     guard(|| {
-        Ok(match with_kernel(|k| k.kind(handle).map_err(set_kind).map(|b| b.code())) {
-            Ok(c) => c,
-            Err(_) => u32::MAX,
-        })
+        Ok(
+            match with_kernel(|k| k.kind(handle).map_err(set_kind).map(|b| b.code())) {
+                Ok(c) => c,
+                Err(_) => u32::MAX,
+            },
+        )
     })
 }
 
@@ -1388,13 +1664,15 @@ pub unsafe extern "C" fn rrk_load_resource(
         } else {
             match std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len)) {
                 Ok(s) => s.to_string(),
-                Err(e) => return Err(set_kind(RrkError::invalid(format!("资源 key 非 UTF-8: {e}")))),
+                Err(e) => {
+                    return Err(set_kind(RrkError::invalid(format!(
+                        "资源 key 非 UTF-8: {e}"
+                    ))))
+                }
             }
         };
         let book = with_kernel(|k| k.book_arc(handle).map_err(set_kind))?;
-        let r = book
-            .load_resource(&ResourceKey(key))
-            .map_err(set_kind)?;
+        let r = book.load_resource(&ResourceKey(key)).map_err(set_kind)?;
         write_buf(r.data.to_vec(), out_ptr, out_len);
         Ok(0)
     })
@@ -1481,7 +1759,9 @@ fn style_spec_of(handle: StyleHandle) -> Result<rrk_model::StyleSpec, u32> {
     let index = (handle & 0xFFFF_FFFF) as usize;
     let generation = handle >> 32;
     let table = lock_recover(styles_table());
-    let slot = table.get(index).ok_or_else(|| set_kind(RrkError::invalid("样式句柄越界")))?;
+    let slot = table
+        .get(index)
+        .ok_or_else(|| set_kind(RrkError::invalid("样式句柄越界")))?;
     if slot.generation != generation {
         return Err(set_kind(RrkError::invalid("样式句柄已失效（代数不匹配）")));
     }
@@ -1496,7 +1776,9 @@ fn viewport_of(handle: ViewportHandle) -> Result<rrk_model::Viewport, u32> {
     let index = (handle & 0xFFFF_FFFF) as usize;
     let generation = handle >> 32;
     let table = lock_recover(viewports_table());
-    let slot = table.get(index).ok_or_else(|| set_kind(RrkError::invalid("视口句柄越界")))?;
+    let slot = table
+        .get(index)
+        .ok_or_else(|| set_kind(RrkError::invalid("视口句柄越界")))?;
     if slot.generation != generation {
         return Err(set_kind(RrkError::invalid("视口句柄已失效（代数不匹配）")));
     }
@@ -1529,7 +1811,10 @@ pub unsafe extern "C" fn rrk_style_create(
         let index = match table.iter().position(|s| s.generation == 0) {
             Some(i) => i,
             None => {
-                table.push(StyleSlot { generation: 0, spec: spec.clone() });
+                table.push(StyleSlot {
+                    generation: 0,
+                    spec: spec.clone(),
+                });
                 table.len() - 1
             }
         };
@@ -1659,6 +1944,100 @@ pub extern "C" fn rrk_style_set_align(handle: StyleHandle, align: u32) -> u32 {
     })
 }
 
+/// 设置段落间距 em 数（默认 0.35em）。
+#[no_mangle]
+pub extern "C" fn rrk_style_set_para_spacing_em(handle: StyleHandle, para_spacing_em: f32) -> u32 {
+    guard(|| {
+        let mut table = lock_recover(styles_table());
+        let index = (handle & 0xFFFF_FFFF) as usize;
+        let generation = handle >> 32;
+        let slot = table
+            .get_mut(index)
+            .ok_or_else(|| set_kind(RrkError::invalid("样式句柄越界")))?;
+        if slot.generation != generation {
+            return Err(set_kind(RrkError::invalid("样式句柄已失效（代数不匹配）")));
+        }
+        slot.spec.para_spacing_em = para_spacing_em.max(0.0);
+        Ok(0)
+    })
+}
+
+/// 设置字间距（px，默认 0.0）。
+#[no_mangle]
+pub extern "C" fn rrk_style_set_letter_spacing(handle: StyleHandle, letter_spacing: f32) -> u32 {
+    guard(|| {
+        let mut table = lock_recover(styles_table());
+        let index = (handle & 0xFFFF_FFFF) as usize;
+        let generation = handle >> 32;
+        let slot = table
+            .get_mut(index)
+            .ok_or_else(|| set_kind(RrkError::invalid("样式句柄越界")))?;
+        if slot.generation != generation {
+            return Err(set_kind(RrkError::invalid("样式句柄已失效（代数不匹配）")));
+        }
+        slot.spec.letter_spacing = letter_spacing;
+        Ok(0)
+    })
+}
+
+/// 设置页面四边内边距（逻辑像素 px；排版时视口扣除边距，导出坐标自动偏移）。
+#[no_mangle]
+pub extern "C" fn rrk_style_set_page_padding(
+    handle: StyleHandle,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> u32 {
+    guard(|| {
+        let mut table = lock_recover(styles_table());
+        let index = (handle & 0xFFFF_FFFF) as usize;
+        let generation = handle >> 32;
+        let slot = table
+            .get_mut(index)
+            .ok_or_else(|| set_kind(RrkError::invalid("样式句柄越界")))?;
+        if slot.generation != generation {
+            return Err(set_kind(RrkError::invalid("样式句柄已失效（代数不匹配）")));
+        }
+        slot.spec.page_padding = rrk_model::PagePadding {
+            left: left.max(0.0),
+            top: top.max(0.0),
+            right: right.max(0.0),
+            bottom: bottom.max(0.0),
+        };
+        Ok(0)
+    })
+}
+
+/// 向内核排版器池注册自定义字体字节（TTF/OTF/TTC）：解决宿主（如 Flutter）与
+/// 内核（Parley）跨引擎渲染字宽不一致的问题——两边同时加载同一份字体字节即可。
+///
+/// # Safety
+/// `data_ptr` 必须指向至少 `data_len` 字节的可读缓冲；内核在返回前拷贝，
+/// 调用返回后宿主可立即释放该缓冲。
+#[no_mangle]
+pub unsafe extern "C" fn rrk_register_font_bytes(data_ptr: *const u8, data_len: usize) -> u32 {
+    guard(|| {
+        if data_ptr.is_null() || data_len == 0 {
+            return Err(set_kind(RrkError::invalid("字体字节为空")));
+        }
+        let bytes = std::slice::from_raw_parts(data_ptr, data_len).to_vec();
+        // 先试注册一次校验合法性
+        let mut probe = rrk_layout::Layouter::new();
+        if probe.register_font_bytes(bytes.clone()) == 0 {
+            return Err(set_kind(RrkError::corrupt("无法解析的字体字节")));
+        }
+        lock_recover(registered_fonts_list()).push(bytes.clone());
+        for slot in layout_pool() {
+            let mut guard = lock_recover(slot);
+            if let Some(l) = guard.as_mut() {
+                l.register_font_bytes(bytes.clone());
+            }
+        }
+        Ok(0)
+    })
+}
+
 /// 创建视口句柄（CSS 像素尺寸 + dpr）。
 #[no_mangle]
 pub extern "C" fn rrk_viewport_create(width: f32, height: f32, dpr: f32) -> u64 {
@@ -1699,11 +2078,7 @@ pub extern "C" fn rrk_viewport_destroy(handle: ViewportHandle) -> u32 {
 
 /// 更新视口尺寸（窗口旋转 / 分屏；dpr 不变）。
 #[no_mangle]
-pub extern "C" fn rrk_viewport_set_size(
-    handle: ViewportHandle,
-    width: f32,
-    height: f32,
-) -> u32 {
+pub extern "C" fn rrk_viewport_set_size(handle: ViewportHandle, width: f32, height: f32) -> u32 {
     guard(|| {
         let mut table = lock_recover(viewports_table());
         let index = (handle & 0xFFFF_FFFF) as usize;
@@ -1777,7 +2152,11 @@ pub unsafe extern "C" fn rrk_cache_configure(
         } else {
             match std::str::from_utf8(std::slice::from_raw_parts(dir_ptr, dir_len)) {
                 Ok(s) => s.to_string(),
-                Err(e) => return Err(set_kind(RrkError::invalid(format!("缓存目录非 UTF-8: {e}")))),
+                Err(e) => {
+                    return Err(set_kind(RrkError::invalid(format!(
+                        "缓存目录非 UTF-8: {e}"
+                    ))))
+                }
             }
         };
         let mut guard = lock_recover(&CACHE);
@@ -1807,11 +2186,16 @@ pub unsafe extern "C" fn rrk_content_cache_configure(
         } else {
             match std::str::from_utf8(std::slice::from_raw_parts(dir_ptr, dir_len)) {
                 Ok(s) => s.to_string(),
-                Err(e) => return Err(set_kind(RrkError::invalid(format!("缓存目录非 UTF-8: {e}")))),
+                Err(e) => {
+                    return Err(set_kind(RrkError::invalid(format!(
+                        "缓存目录非 UTF-8: {e}"
+                    ))))
+                }
             }
         };
         with_kernel(|k| {
-            k.configure_content_cache(&dir, mem_bytes).map_err(set_kind)?;
+            k.configure_content_cache(&dir, mem_bytes)
+                .map_err(set_kind)?;
             Ok(0)
         })
     })
@@ -1824,17 +2208,18 @@ pub unsafe extern "C" fn rrk_content_cache_configure(
 /// 缓存仍保留 open 索引。空路径 = 显式关闭 open 索引持久化。
 /// open 索引只走 C2 磁盘层、不占 C1 内存 LRU，故没有 mem_bytes 参数。
 #[no_mangle]
-pub unsafe extern "C" fn rrk_open_index_cache_configure(
-    dir_ptr: *const u8,
-    dir_len: usize,
-) -> u32 {
+pub unsafe extern "C" fn rrk_open_index_cache_configure(dir_ptr: *const u8, dir_len: usize) -> u32 {
     guard(|| {
         let dir = if dir_ptr.is_null() || dir_len == 0 {
             String::new()
         } else {
             match std::str::from_utf8(std::slice::from_raw_parts(dir_ptr, dir_len)) {
                 Ok(s) => s.to_string(),
-                Err(e) => return Err(set_kind(RrkError::invalid(format!("缓存目录非 UTF-8: {e}")))),
+                Err(e) => {
+                    return Err(set_kind(RrkError::invalid(format!(
+                        "缓存目录非 UTF-8: {e}"
+                    ))))
+                }
             }
         };
         with_kernel(|k| {
@@ -1888,16 +2273,18 @@ pub unsafe extern "C" fn rrk_content_cache_stats(
 /// 排版计数为进程级累计（不随书关闭清零）；内容缓存计数见
 /// [`rrk_content_cache_stats`]（可清零）。
 #[no_mangle]
-pub unsafe extern "C" fn rrk_stats(
-    out_ptr: *mut *mut u8,
-    out_len: *mut usize,
-) -> u32 {
+pub unsafe extern "C" fn rrk_stats(out_ptr: *mut *mut u8, out_len: *mut usize) -> u32 {
     guard(|| {
         if out_ptr.is_null() || out_len.is_null() {
             return Err(set_kind(RrkError::invalid("空指针")));
         }
         let (books, searches, indexes, content) = with_kernel(|k| {
-            Ok((k.open_count(), k.search_count(), k.index_count(), k.content_cache_stats()))
+            Ok((
+                k.open_count(),
+                k.search_count(),
+                k.index_count(),
+                k.content_cache_stats(),
+            ))
         })?;
         let mut out = String::with_capacity(320);
         let _ = write!(
@@ -1936,7 +2323,9 @@ pub unsafe extern "C" fn rrk_progress_of(
             return Err(set_kind(RrkError::invalid("空指针")));
         }
         with_kernel(|k| {
-            *out_percent = k.progress_of(handle, chapter, byte_offset).map_err(set_kind)?;
+            *out_percent = k
+                .progress_of(handle, chapter, byte_offset)
+                .map_err(set_kind)?;
             Ok(0)
         })
     })
@@ -2018,7 +2407,9 @@ pub unsafe extern "C" fn rrk_slice_text(
             return Err(set_kind(RrkError::invalid("空指针")));
         }
         with_kernel(|k| {
-            let s = k.slice_text(handle, chapter, start, end).map_err(set_kind)?;
+            let s = k
+                .slice_text(handle, chapter, start, end)
+                .map_err(set_kind)?;
             write_buf(s.into_bytes(), out_ptr, out_len);
             Ok(0)
         })
@@ -2099,20 +2490,31 @@ fn layout_pages_cached(
     }
     LAYOUT_MISSES.fetch_add(1, Ordering::Relaxed);
 
-    // miss：载章 + 排版（内核锁外；排版器只在 layout 期间短暂持锁；
+    // miss：载章（走内容级缓存三段式，免重复解压清洗） + 排版（内核锁外；排版器只在 layout 期间短暂持锁；
     // 取消走 per-request 令牌——本请求登记在册，别人启动不影响它）
-    let content = book.load_chapter(chapter_id).map_err(set_kind)?;
+    let (book, cached_chap, chap_key) =
+        with_kernel(|k| k.chapter_lookup(handle, chapter_id).map_err(set_kind))?;
+    let content = match cached_chap {
+        Some(c) => c,
+        None => {
+            let c = book.load_chapter(chapter_id).map_err(set_kind)?;
+            let _ = with_kernel(|k| {
+                k.chapter_store(chap_key, &c);
+                Ok(())
+            });
+            c
+        }
+    };
     let pages = {
         let run = LayoutRun::begin(handle);
         let mut guard = acquire_layouter();
-        let layouter = guard.get_or_insert_with(rrk_layout::Layouter::new);
+        let layouter = guard.get_or_insert_with(new_layouter_with_fonts);
         layouter
             .layout_cancellable(&content, style, vp, &run.token)
             .map_err(set_kind)?
     };
     let payload = rrk_model::encode_pages(&pages);
-    if let Some((store, mem)) = lock_recover(&CACHE).as_mut()
-    {
+    if let Some((store, mem)) = lock_recover(&CACHE).as_mut() {
         let _ = store.save(&key, &payload);
         mem.protect(key);
         mem.put(key, payload);
@@ -2160,9 +2562,14 @@ pub unsafe extern "C" fn rrk_page_at(
         let style = style_spec_of(style)?;
         let vp = viewport_of(viewport)?;
         let pages = layout_pages_cached(handle, chapter_id, &style, &vp)?;
-        let idx =
-            rrk_layout::page_at(&pages, rrk_model::SemanticPos { chapter: chapter_id, char_offset })
-                .unwrap_or(0);
+        let idx = rrk_layout::page_at(
+            &pages,
+            rrk_model::SemanticPos {
+                chapter: chapter_id,
+                char_offset,
+            },
+        )
+        .unwrap_or(0);
         *out_page = idx as u32;
         Ok(0)
     })
@@ -2182,12 +2589,7 @@ pub unsafe extern "C" fn rrk_page_at(
 ///
 /// 越界钳制：x 在行首前 → 行首；x 在最右 run 之后 → 行末；
 /// y 越界由调用方钳行后传入。返回值恒为合法 UTF-8 字符边界。
-fn run_offset_at(
-    x: f32,
-    runs: &[rrk_model::TextRun],
-    hit_line: u32,
-    hit_range: (u32, u32),
-) -> u32 {
+fn run_offset_at(x: f32, runs: &[rrk_model::TextRun], hit_line: u32, hit_range: (u32, u32)) -> u32 {
     let mut right_edge = f32::NEG_INFINITY;
     let mut hit: Option<&rrk_model::TextRun> = None;
     for r in runs.iter() {
@@ -2195,7 +2597,11 @@ fn run_offset_at(
             continue;
         }
         // 未知宽度（v1 旧缓存）无法判右缘：视为延伸到无穷，避免误钄行末
-        let edge = if r.width > 0.0 { r.x + r.width } else { f32::INFINITY };
+        let edge = if r.width > 0.0 {
+            r.x + r.width
+        } else {
+            f32::INFINITY
+        };
         right_edge = right_edge.max(edge);
         if x >= r.x {
             hit = Some(r);
@@ -2209,7 +2615,10 @@ fn run_offset_at(
         // x 在本行所有 run 之前 → 行首
         return hit_range.0;
     };
-    let clamp = |v: u32| v.clamp(r.range.0, r.range.1).clamp(hit_range.0, hit_range.1);
+    let clamp = |v: u32| {
+        v.clamp(r.range.0, r.range.1)
+            .clamp(hit_range.0, hit_range.1)
+    };
     if r.clusters.is_empty() {
         // 防御性：没有 cluster 表（旧 payload 已被 schema 丢弃，这里只防
         // 手工构造的 run）→ 退回 run 起点，恒为合法边界。
@@ -2219,11 +2628,18 @@ fn run_offset_at(
     // 合法字符边界。
     let x_rel = x - r.x;
     let idx = r.clusters.partition_point(|(_, cx)| *cx <= x_rel);
-    let off = if idx == 0 { r.clusters[0].0 } else { r.clusters[idx - 1].0 };
+    let off = if idx == 0 {
+        r.clusters[0].0
+    } else {
+        r.clusters[idx - 1].0
+    };
     clamp(off)
 }
 
-/// 页内命中测试：(页内 x, y) → 语义偏移（run 级粒度 + run 内比例）。
+/// 页内命中测试：(页内 x, y) → 语义偏移 + 命中内链/插图。
+///
+/// 文本落点走 `run_offset_at` 的 cluster 边界表（恒为合法 UTF-8 边界），
+/// 再按章内链区间与页内插图矩形回填 `link` / `image`。
 #[no_mangle]
 pub unsafe extern "C" fn rrk_hit_test(
     handle: BookHandle,
@@ -2247,9 +2663,16 @@ pub unsafe extern "C" fn rrk_hit_test(
             .get(page_index as usize)
             .ok_or_else(|| set_kind(RrkError::invalid("页越界")))?;
 
-        // 找目标页的行（按累计行高定位 y）：落到行间即归上一行，
+        // 0) 先检查是否点中页内插图
+        let hit_image = page
+            .images
+            .iter()
+            .find(|im| x >= im.x && x <= im.x + im.w && y >= im.y && y <= im.y + im.h)
+            .map(|im| im.key.0.clone());
+
+        // 找目标页的行（按累计行高定位 y，扣除顶部 padding）：落到行间即归上一行，
         // 超出末行钳到最后一行（旧实现 y 越界静默返回 offset 0/line 0）。
-        let mut y_cursor = 0.0f32;
+        let mut y_cursor = style.page_padding.top;
         let mut hit_line = (page.lines.len().saturating_sub(1)) as u32;
         let mut hit_range = (0u32, 0u32);
         for (i, l) in page.lines.iter().enumerate() {
@@ -2261,15 +2684,155 @@ pub unsafe extern "C" fn rrk_hit_test(
             y_cursor += l.height;
         }
         // 深审 A2 彻底解：查页内 cluster 边界表定位，**不载章**
-        // （旧实现每次 hit_test 都要过一次内容级缓存三段式，miss 时整章
-        // inflate + 清洗，只为把字节偏移吸附到字符边界）。
         let best = run_offset_at(x, &page.runs, hit_line, hit_range);
-        let mut out = String::with_capacity(64);
-        out.push_str(&format!(
-            "{{\"offset\":{},\"line\":{},\"range\":[{},{}]}}",
+
+        // 检查落点是否命中内链（走章内容缓存，若未缓存则锁外载入）
+        let hit_link = {
+            let (book, cached, key) =
+                with_kernel(|k| k.chapter_lookup(handle, chapter_id).map_err(set_kind))?;
+            let content = match cached {
+                Some(c) => c,
+                None => {
+                    let c = book.load_chapter(chapter_id).map_err(set_kind)?;
+                    let _ = with_kernel(|k| {
+                        k.chapter_store(key, &c);
+                        Ok(())
+                    });
+                    c
+                }
+            };
+            content
+                .link_ranges
+                .iter()
+                .find(|l| best >= l.range.start && best < l.range.end)
+                .map(|l| l.href.clone())
+        };
+
+        let mut out = String::with_capacity(128);
+        let _ = write!(
+            out,
+            "{{\"offset\":{},\"line\":{},\"range\":[{},{}],\"link\":",
             best, hit_line, hit_range.0, hit_range.1
-        ));
+        );
+        match &hit_link {
+            Some(href) => json_str(href, &mut out),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"image\":");
+        match &hit_image {
+            Some(key) => json_str(key, &mut out),
+            None => out.push_str("null"),
+        }
+        out.push('}');
         write_buf(out.into_bytes(), out_ptr, out_len);
+        Ok(0)
+    })
+}
+
+/// 计算页内给定字节区间 `[start_byte, end_byte)` 的高亮/选区矩形列表（纯函数）。
+fn rects_for_range_on_page(
+    page: &rrk_model::LayoutPage,
+    start_byte: u32,
+    end_byte: u32,
+    pad_top: f32,
+) -> Vec<(f32, f32, f32, f32, u32)> {
+    let (s, e) = if start_byte <= end_byte {
+        (start_byte, end_byte)
+    } else {
+        (end_byte, start_byte)
+    };
+    if s >= e {
+        return Vec::new();
+    }
+    let mut line_tops = Vec::with_capacity(page.lines.len());
+    let mut y_cur = pad_top;
+    for l in &page.lines {
+        line_tops.push((y_cur, l.height));
+        y_cur += l.height;
+    }
+
+    let mut rects: Vec<(f32, f32, f32, f32, u32)> = Vec::new();
+    for (line_idx, &(line_y, line_h)) in line_tops.iter().enumerate() {
+        let line_u32 = line_idx as u32;
+        let mut x_min = f32::INFINITY;
+        let mut x_max = f32::NEG_INFINITY;
+        for r in page.runs.iter().filter(|r| r.line == line_u32) {
+            let rs = r.range.0.max(s);
+            let re = r.range.1.min(e);
+            if rs >= re {
+                continue;
+            }
+            let (rx0, rx1) = if r.clusters.is_empty() {
+                (r.x, r.x + r.width)
+            } else {
+                // clusters 按 x 升序：(offset, rel_x)。选区起点若落在某个 cluster
+                // 内部，必须从**该 cluster 起点**开始（不能回退到 run 起点），
+                // 否则 `[6,7)` 这类区间会把前面的字也涂上。
+                let mut c_start: Option<f32> = None;
+                let mut c_end = r.width;
+                for (k, &(off, cx)) in r.clusters.iter().enumerate() {
+                    let next_off = r.clusters.get(k + 1).map(|c| c.0).unwrap_or(r.range.1);
+                    let next_cx = r.clusters.get(k + 1).map(|c| c.1).unwrap_or(r.width);
+                    if off < re && next_off > rs {
+                        c_start.get_or_insert(cx);
+                        c_end = next_cx;
+                    }
+                }
+                let c_start = c_start.unwrap_or(0.0);
+                (r.x + c_start, r.x + c_end.max(c_start))
+            };
+            x_min = x_min.min(rx0);
+            x_max = x_max.max(rx1);
+        }
+        if x_min < x_max {
+            rects.push((x_min, line_y, x_max - x_min, line_h, line_u32));
+        }
+    }
+    rects
+}
+
+/// 选区/搜索高亮/划线笔记矩形反查：给定章内 UTF-8 字节区间 `[start_byte, end_byte)`，
+/// 返回它在目标页上的包围矩形列表 JSON：`[{"x":..,"y":..,"w":..,"h":..,"line":..}]`。
+///
+/// # Safety
+/// `out_ptr` / `out_len` 必须是可写的有效指针；成功时写入内核分配的缓冲，
+/// 调用方负责 `rrk_buf_free`。
+#[no_mangle]
+pub unsafe extern "C" fn rrk_rects_for_range(
+    handle: BookHandle,
+    chapter_id: u32,
+    page_index: u32,
+    start_byte: u32,
+    end_byte: u32,
+    style: StyleHandle,
+    viewport: ViewportHandle,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> u32 {
+    guard(|| {
+        if out_ptr.is_null() || out_len.is_null() {
+            return Err(set_kind(RrkError::invalid("空指针")));
+        }
+        let style = style_spec_of(style)?;
+        let vp = viewport_of(viewport)?;
+        let pages = layout_pages_cached(handle, chapter_id, &style, &vp)?;
+        let page = pages
+            .get(page_index as usize)
+            .ok_or_else(|| set_kind(RrkError::invalid("页越界")))?;
+        let rects = rects_for_range_on_page(page, start_byte, end_byte, style.page_padding.top);
+        let mut s = String::with_capacity(64 * rects.len().max(1));
+        s.push('[');
+        for (i, (x, y, w, h, line)) in rects.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(
+                s,
+                "{{\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"line\":{line}}}"
+            );
+        }
+        s.push(']');
+        write_buf(s.into_bytes(), out_ptr, out_len);
         Ok(0)
     })
 }
@@ -2351,7 +2914,10 @@ pub unsafe extern "C" fn rrk_image_dimensions(
         match rrk_image::dimensions(bytes) {
             Some(s) => {
                 let mut json = String::with_capacity(96);
-                json.push_str(&format!("{{\"width\":{},\"height\":{},\"format\":", s.width, s.height));
+                json.push_str(&format!(
+                    "{{\"width\":{},\"height\":{},\"format\":",
+                    s.width, s.height
+                ));
                 json_str(s.format.name(), &mut json);
                 json.push_str(",\"mime\":");
                 json_str(s.format.mime(), &mut json);
@@ -2485,7 +3051,10 @@ fn scored_json(hits: &[rrk_search::ScoredHit]) -> Vec<u8> {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format!("{{\"chapter\":{},\"score\":{:.4}}}", h.chapter, h.score));
+        s.push_str(&format!(
+            "{{\"chapter\":{},\"score\":{:.4}}}",
+            h.chapter, h.score
+        ));
     }
     s.push(']');
     s.into_bytes()
@@ -2510,7 +3079,11 @@ pub unsafe extern "C" fn rrk_search_open(
         };
         let opts = rrk_search::SearchOptions {
             case_sensitive: case_sensitive != 0,
-            context_chars: if context_chars == 0 { 30 } else { context_chars },
+            context_chars: if context_chars == 0 {
+                30
+            } else {
+                context_chars
+            },
         };
         with_kernel(|k| k.search_open(handle, &query, opts).map_err(set_kind)).unwrap_or(0)
     })
@@ -2533,8 +3106,7 @@ pub unsafe extern "C" fn rrk_search_next(
         }
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
-        let (session, _cancel) =
-            with_kernel(|k| k.search_session(search_id).map_err(set_kind))?;
+        let (session, _cancel) = with_kernel(|k| k.search_session(search_id).map_err(set_kind))?;
         let mut s = lock_recover(&session);
         let page = s.next(max_hits).map_err(set_kind)?;
         write_buf(search_page_json(&page), out_ptr, out_len);
@@ -2570,7 +3142,11 @@ pub unsafe extern "C" fn rrk_search_chapter(
         let query = read_utf8(query_ptr, query_len, "检索词")?;
         let opts = rrk_search::SearchOptions {
             case_sensitive: case_sensitive != 0,
-            context_chars: if context_chars == 0 { 30 } else { context_chars },
+            context_chars: if context_chars == 0 {
+                30
+            } else {
+                context_chars
+            },
         };
         // 锁外检索（§二.4）：书源锁内取出（微秒级），扫描/清洗重活不持内核锁；
         // done/cap 语义与 Kernel::search_chapter 同源（rrk_search::search_chapter_once）
@@ -2585,7 +3161,9 @@ pub unsafe extern "C" fn rrk_search_chapter(
 /// 开一个 BM25 索引会话；成功返回 `index_id`（≥1），失败返回 0。
 #[no_mangle]
 pub extern "C" fn rrk_bm25_open(handle: BookHandle) -> u64 {
-    guard_val(0, || with_kernel(|k| k.bm25_open(handle).map_err(set_kind)).unwrap_or(0))
+    guard_val(0, || {
+        with_kernel(|k| k.bm25_open(handle).map_err(set_kind)).unwrap_or(0)
+    })
 }
 
 /// 从宿主落盘的索引字节载入（跨启动复用）；成功返回 `index_id`，失败返回 0。
@@ -2676,7 +3254,10 @@ pub unsafe extern "C" fn rrk_bm25_query(
         }
         let job = with_kernel(|k| k.bm25_job(index_id).map_err(set_kind))?;
         let j = lock_recover(&job);
-        let hits = j.index().map_err(set_kind)?.query(&query, top_k.max(1) as usize);
+        let hits = j
+            .index()
+            .map_err(set_kind)?
+            .query(&query, top_k.max(1) as usize);
         write_buf(scored_json(&hits), out_ptr, out_len);
         Ok(0)
     })

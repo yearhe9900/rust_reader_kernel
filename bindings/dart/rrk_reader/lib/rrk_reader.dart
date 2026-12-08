@@ -8,6 +8,7 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io' show Platform;
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -20,8 +21,11 @@ import 'package:ffi/ffi.dart';
 /// v12 = rrk_open_bytes（内存开书）/ rrk_open_index_cache_configure
 ///       （open 索引缓存独立开关）/ rrk_cache_set_disk_limit（磁盘配额）；
 /// v13 = 排版参数句柄化（rrk_style_* / rrk_viewport_*）：四个排版出口签名改为
-///       只接 (style, viewport) 句柄；另加段落语义角色（blocks JSON 增 role 字段）。
-const int kRrkAbiVersion = 13;
+///       只接 (style, viewport) 句柄；另加段落语义角色（blocks JSON 增 role 字段）；
+/// v14 = 样式扩展（段落间距/字间距/页边距 setter）+ 字体字节注册 +
+///       选区矩形 `rectsForRange` + hit_test 增 link/image 命中 +
+///       pages JSON 增 images / 行内样式位。
+const int kRrkAbiVersion = 14;
 
 /// 内核错误（错误码语义见 rrk_model::RrkErrorKind）。
 class RrkException implements Exception {
@@ -107,6 +111,17 @@ typedef _StyleSetIndentNative = Uint32 Function(Uint64, Float);
 typedef _StyleSetIndentDart = int Function(int, double);
 typedef _StyleSetAlignNative = Uint32 Function(Uint64, Uint32);
 typedef _StyleSetAlignDart = int Function(int, int);
+// ABI 14：样式扩展
+typedef _StyleSetF32Native = Uint32 Function(Uint64, Float);
+typedef _StyleSetF32Dart = int Function(int, double);
+typedef _StyleSetPaddingNative = Uint32 Function(Uint64, Float, Float, Float, Float);
+typedef _StyleSetPaddingDart = int Function(int, double, double, double, double);
+typedef _FontRegisterNative = Uint32 Function(Pointer<Uint8>, IntPtr);
+typedef _FontRegisterDart = int Function(Pointer<Uint8>, int);
+typedef _RectsNative = Uint32 Function(Uint64, Uint32, Uint32, Uint32, Uint32, Uint64, Uint64,
+    Pointer<Pointer<Uint8>>, Pointer<IntPtr>);
+typedef _RectsDart = int Function(int, int, int, int, int, int, int,
+    Pointer<Pointer<Uint8>>, Pointer<IntPtr>);
 typedef _ViewportCreateNative = Uint64 Function(Float, Float, Float);
 typedef _ViewportCreateDart = int Function(double, double, double);
 typedef _ViewportDestroyNative = Uint32 Function(Uint64);
@@ -226,6 +241,16 @@ class _Bindings {
             'rrk_style_set_para_indent_em'),
         styleSetAlign =
             lib.lookupFunction<_StyleSetAlignNative, _StyleSetAlignDart>('rrk_style_set_align'),
+        styleSetParaSpacingEm = lib.lookupFunction<_StyleSetF32Native, _StyleSetF32Dart>(
+            'rrk_style_set_para_spacing_em'),
+        styleSetLetterSpacing = lib.lookupFunction<_StyleSetF32Native, _StyleSetF32Dart>(
+            'rrk_style_set_letter_spacing'),
+        styleSetPagePadding = lib.lookupFunction<_StyleSetPaddingNative, _StyleSetPaddingDart>(
+            'rrk_style_set_page_padding'),
+        registerFontBytes =
+            lib.lookupFunction<_FontRegisterNative, _FontRegisterDart>('rrk_register_font_bytes'),
+        rectsForRange =
+            lib.lookupFunction<_RectsNative, _RectsDart>('rrk_rects_for_range'),
         viewportCreate =
             lib.lookupFunction<_ViewportCreateNative, _ViewportCreateDart>('rrk_viewport_create'),
         viewportDestroy =
@@ -294,6 +319,11 @@ class _Bindings {
   final _StyleSetLineHeightDart styleSetLineHeight;
   final _StyleSetIndentDart styleSetParaIndentEm;
   final _StyleSetAlignDart styleSetAlign;
+  final _StyleSetF32Dart styleSetParaSpacingEm;
+  final _StyleSetF32Dart styleSetLetterSpacing;
+  final _StyleSetPaddingDart styleSetPagePadding;
+  final _FontRegisterDart registerFontBytes;
+  final _RectsDart rectsForRange;
   final _ViewportCreateDart viewportCreate;
   final _ViewportDestroyDart viewportDestroy;
   final _ViewportSetSizeDart viewportSetSize;
@@ -404,6 +434,29 @@ class RrkStyle {
     final code = _b.styleSetAlign(handle, align);
     if (code != 0) throw RrkEngine._lastError(_b);
   }
+
+  /// 段落间距 em 数（默认 0.35em；0 = 段落紧贴）。
+  void setParaSpacingEm(double em) {
+    final code = _b.styleSetParaSpacingEm(handle, em);
+    if (code != 0) throw RrkEngine._lastError(_b);
+  }
+
+  /// 字间距（px，默认 0.0）。
+  void setLetterSpacing(double px) {
+    final code = _b.styleSetLetterSpacing(handle, px);
+    if (code != 0) throw RrkEngine._lastError(_b);
+  }
+
+  /// 页面四边内边距（逻辑像素 px）。排版视口自动扣除，导出坐标自动偏移。
+  void setPagePadding({
+    double left = 0.0,
+    double top = 0.0,
+    double right = 0.0,
+    double bottom = 0.0,
+  }) {
+    final code = _b.styleSetPagePadding(handle, left, top, right, bottom);
+    if (code != 0) throw RrkEngine._lastError(_b);
+  }
 }
 
 /// 排版视口句柄（ABI 13）：CSS 像素尺寸 + dpr。
@@ -444,6 +497,9 @@ class RrkViewport {
 }
 
 class RrkEngine {
+  /// 最近一次 [init] 使用的显式库路径（Isolate 包装器在子 isolate 中复用它）。
+  static String? _libPath;
+
   /// 加载原生内核库并校验 ABI 版本。
   ///
   /// [libPath] 省略时按下列顺序自动解析（便于宿主零配置接入）：
@@ -469,7 +525,25 @@ class RrkEngine {
     if (abi != kRrkAbiVersion) {
       throw RrkException(1999, 'ABI 版本不匹配：内核=$abi，封装=$kRrkAbiVersion');
     }
+    _libPath = explicit;
     _b = _Bindings(lib);
+  }
+
+  /// 向内核排版器池注册自定义字体字节（TTF/OTF/TTC，ABI 14）。
+  ///
+  /// 与 Flutter 侧加载同一份字体字节后，Parley 断行与 Flutter 绘制使用同一
+  /// 字宽，解决跨引擎字体回退/字重差异导致的行宽错位。可多次调用注册多份字体。
+  static void registerFontBytes(Uint8List bytes) {
+    if (bytes.isEmpty) throw RrkException(1004, '字体字节为空');
+    final b = _bindings;
+    final src = malloc<Uint8>(bytes.length);
+    try {
+      src.asTypedList(bytes.length).setAll(0, bytes);
+      final code = b.registerFontBytes(src, bytes.length);
+      if (code != 0) throw _lastError(b);
+    } finally {
+      malloc.free(src);
+    }
   }
 
   /// 未显式指定库路径时的平台默认库名。
@@ -584,6 +658,27 @@ class RrkEngine {
     } finally {
       malloc.free(pathPtr);
     }
+  }
+
+  /// [openBook] 的异步/Isolate 版本：格式嗅探 + 目录解析 + 索引重建在子
+  /// isolate 执行，大书开书不卡 UI。返回的句柄为进程级整数，主 isolate 可
+  /// 继续使用。
+  static Future<RrkBook> openBookAsync(String path) async {
+    _bindings; // 主 isolate 必须已 init（与 openBook 的前置条件一致）
+    final libPath = _libPath;
+    final handle = await Isolate.run(() {
+      RrkEngine.init(libPath);
+      final b = _bindings;
+      final pathPtr = path.toNativeUtf8();
+      try {
+        final h = b.open(pathPtr, utf8.encode(path).length);
+        if (h == 0) throw _lastError(b);
+        return h;
+      } finally {
+        malloc.free(pathPtr);
+      }
+    });
+    return RrkBook._(handle);
   }
 
   /// 打开一本**内存中的书**（ABI 12）。
@@ -911,26 +1006,44 @@ class ReaderLine {
 /// 文本 run（字体/字号/位置；文本范围 = 章文本 UTF-8 字节偏移）。
 class ReaderRun {
   ReaderRun._(this.line, this.x, this.baseline, this.fontSize, this.bold, this.italic,
-      this.start, this.end);
+      this.underline, this.strikethrough, this.superscript, this.subscript, this.start, this.end);
   final int line;
   final double x;
   final double baseline;
   final double fontSize;
   final bool bold;
   final bool italic;
+  final bool underline;
+  final bool strikethrough;
+
+  /// 上/下标：内核已按 0.75 字号 + 基线偏移排版，宿主只需按 [fontSize] 绘制。
+  final bool superscript;
+  final bool subscript;
   final int start;
   final int end;
 }
 
+/// 页内插图（EPUB/MOBI 块级图；配合 [RrkBook.loadResource] 取字节）。
+class ReaderImage {
+  ReaderImage._(this.key, this.x, this.y, this.width, this.height);
+  final String key;
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+}
+
 /// 版式页（几何模式数据面 → Flutter 自绘）。
 class ReaderPage {
-  ReaderPage._(this.index, this.start, this.end, this.height, this.lines, this.runs);
+  ReaderPage._(
+      this.index, this.start, this.end, this.height, this.lines, this.runs, this.images);
   final int index;
   final int start;
   final int end;
   final double height;
   final List<ReaderLine> lines;
   final List<ReaderRun> runs;
+  final List<ReaderImage> images;
 
   static ReaderPage _fromJson(Map<String, dynamic> j) => ReaderPage._(
       j['index'] as int,
@@ -942,10 +1055,50 @@ class ReaderPage {
               e['p'] as bool))
           .toList(),
       (j['runs'] as List)
-          .map((e) => ReaderRun._(e['l'] as int, (e['x'] as num).toDouble(),
-              (e['y'] as num).toDouble(), (e['fs'] as num).toDouble(), e['b'] as bool,
-              e['i'] as bool, e['s'] as int, e['e'] as int))
+          .map((e) => ReaderRun._(
+              e['l'] as int,
+              (e['x'] as num).toDouble(),
+              (e['y'] as num).toDouble(),
+              (e['fs'] as num).toDouble(),
+              e['b'] as bool,
+              e['i'] as bool,
+              (e['u'] as bool?) ?? false,
+              (e['st'] as bool?) ?? false,
+              (e['sup'] as bool?) ?? false,
+              (e['sub'] as bool?) ?? false,
+              e['s'] as int,
+              e['e'] as int))
+          .toList(),
+      ((j['images'] as List?) ?? const [])
+          .map((e) => ReaderImage._(e['key'] as String, (e['x'] as num).toDouble(),
+              (e['y'] as num).toDouble(), (e['w'] as num).toDouble(),
+              (e['h'] as num).toDouble()))
           .toList());
+}
+
+/// 页内命中结果（ABI 14）：坐标 + 命中内链/插图（无则为 null）。
+class RrkHitInfo {
+  RrkHitInfo._(this.offset, this.line, this.rangeStart, this.rangeEnd, this.link, this.image);
+  final int offset;
+  final int line;
+  final int rangeStart;
+  final int rangeEnd;
+
+  /// 命中内链目标 href（EPUB 包内路径或 `#frag`）。
+  final String? link;
+
+  /// 命中页内插图的资源 key。
+  final String? image;
+}
+
+/// 页内矩形（选区/搜索高亮/划线笔记反查结果）。
+class RrkRect {
+  RrkRect._(this.x, this.y, this.width, this.height, this.line);
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+  final int line;
 }
 
 /// 正文内链区间：清洗后章文本字节区间 → 目标 href（EPUB 为包内路径或 `#frag`）。
@@ -1207,9 +1360,7 @@ class RrkBook {
     }
   }
 
-  /// 加载一章（正文 + 块结构）。
-  ChapterContent loadChapter(int chapterId) {
-    _check();
+  static (Uint8List, String, String) _loadChapterRaw(int handle, int chapterId) {
     final b = _bindings;
     final textPtr = malloc<Pointer<Uint8>>();
     final textLen = malloc<IntPtr>();
@@ -1219,22 +1370,14 @@ class RrkBook {
     final linksLen = malloc<IntPtr>();
     try {
       final code = b.loadChapter(
-          _handle, chapterId, textPtr, textLen, blocksPtr, blocksLen, linksPtr, linksLen);
-      if (code != 0) _throwCode(code);
+          handle, chapterId, textPtr, textLen, blocksPtr, blocksLen, linksPtr, linksLen);
+      if (code != 0) throw RrkException(code, RrkEngine._lastError(b).message);
       // 正文保留原始 UTF-8 字节：blocks 部件流按字节区间切片（v9）
       final textBytes =
           RrkEngine._takeBytes(b, textPtr.value, textLen.value) ?? Uint8List(0);
-      final text = utf8.decode(textBytes);
       final blocksJson = RrkEngine._takeBuffer(b, blocksPtr.value, blocksLen.value) ?? '[]';
       final linksJson = RrkEngine._takeBuffer(b, linksPtr.value, linksLen.value) ?? '[]';
-      return ChapterContent._(
-          chapterId,
-          text,
-          ChapterBlock._listFromJson(jsonDecode(blocksJson) as List<dynamic>, textBytes),
-          (jsonDecode(linksJson) as List<dynamic>)
-              .map((e) => ChapterLink._(
-                  e['start'] as int, e['end'] as int, e['href'] as String))
-              .toList());
+      return (textBytes, blocksJson, linksJson);
     } finally {
       malloc.free(textPtr);
       malloc.free(textLen);
@@ -1245,26 +1388,78 @@ class RrkBook {
     }
   }
 
+  static ChapterContent _parseChapter(int chapterId, (Uint8List, String, String) raw) {
+    final (textBytes, blocksJson, linksJson) = raw;
+    return ChapterContent._(
+        chapterId,
+        utf8.decode(textBytes),
+        ChapterBlock._listFromJson(jsonDecode(blocksJson) as List<dynamic>, textBytes),
+        (jsonDecode(linksJson) as List<dynamic>)
+            .map((e) => ChapterLink._(
+                e['start'] as int, e['end'] as int, e['href'] as String))
+            .toList());
+  }
+
+  /// 加载一章（正文 + 块结构）。
+  ChapterContent loadChapter(int chapterId) {
+    _check();
+    return _parseChapter(chapterId, _loadChapterRaw(_handle, chapterId));
+  }
+
+  /// [loadChapter] 的异步/Isolate 版本（解压 + 清洗在子 isolate，不阻塞 UI）。
+  Future<ChapterContent> loadChapterAsync(int chapterId) async {
+    _check();
+    final handle = _handle;
+    final libPath = RrkEngine._libPath;
+    final raw = await Isolate.run(() {
+      RrkEngine.init(libPath);
+      return _loadChapterRaw(handle, chapterId);
+    });
+    return _parseChapter(chapterId, raw);
+  }
+
+  static String _pagesJsonRaw(int handle, int chapterId, int style, int viewport) {
+    final b = _bindings;
+    final outPtr = malloc<Pointer<Uint8>>();
+    final outLen = malloc<IntPtr>();
+    try {
+      final code = b.pagesJson(handle, chapterId, style, viewport, outPtr, outLen);
+      if (code != 0) throw RrkException(code, RrkEngine._lastError(b).message);
+      return RrkEngine._takeBuffer(b, outPtr.value, outLen.value) ?? '[]';
+    } finally {
+      malloc.free(outPtr);
+      malloc.free(outLen);
+    }
+  }
+
+  static List<ReaderPage> _parsePages(String json) => (jsonDecode(json) as List<dynamic>)
+      .map((e) => ReaderPage._fromJson(e as Map<String, dynamic>))
+      .toList();
+
   /// 排版一章 → 页数组（几何模式）。
   ///
   /// ABI 13：排版参数走 [RrkStyle] / [RrkViewport] 句柄。宿主应复用同一份
   /// 句柄（换字号 = 改句柄，不是重建），避免每次调用重建。
   List<ReaderPage> pagesOf(int chapterId, RrkStyle style, RrkViewport viewport) {
     _check();
-    final b = _bindings;
-    final outPtr = malloc<Pointer<Uint8>>();
-    final outLen = malloc<IntPtr>();
-    try {
-      final code = b.pagesJson(_handle, chapterId, style.handle, viewport.handle, outPtr, outLen);
-      if (code != 0) _throwCode(code);
-      final json = RrkEngine._takeBuffer(b, outPtr.value, outLen.value) ?? '[]';
-      return (jsonDecode(json) as List<dynamic>)
-          .map((e) => ReaderPage._fromJson(e as Map<String, dynamic>))
-          .toList();
-    } finally {
-      malloc.free(outPtr);
-      malloc.free(outLen);
-    }
+    return _parsePages(_pagesJsonRaw(_handle, chapterId, style.handle, viewport.handle));
+  }
+
+  /// [pagesOf] 的异步/Isolate 版本：整章排版（解压 + 清洗 + 断行 + 分页）
+  /// 在子 isolate 执行，不阻塞 UI 线程。句柄为进程级整数，可跨 isolate 使用；
+  /// 子 isolate 会用同一库路径重新初始化 FFI 绑定。
+  Future<List<ReaderPage>> pagesOfAsync(
+      int chapterId, RrkStyle style, RrkViewport viewport) async {
+    _check();
+    final handle = _handle;
+    final styleHandle = style.handle;
+    final viewportHandle = viewport.handle;
+    final libPath = RrkEngine._libPath;
+    final json = await Isolate.run(() {
+      RrkEngine.init(libPath);
+      return _pagesJsonRaw(handle, chapterId, styleHandle, viewportHandle);
+    });
+    return _parsePages(json);
   }
 
   /// 语义偏移 → 页下标（进度恢复；缓存命中免排版）。
@@ -1390,6 +1585,63 @@ class RrkBook {
       final json = RrkEngine._takeBuffer(b, outPtr.value, outLen.value) ?? '{}';
       final m = jsonDecode(json) as Map<String, dynamic>;
       return (m['offset'] as int, m['line'] as int);
+    } finally {
+      malloc.free(outPtr);
+      malloc.free(outLen);
+    }
+  }
+
+  /// 页内命中测试（ABI 14 完整版）：除偏移/行外，还返回命中内链与页内插图。
+  ///
+  /// 先查插图，再按行/run 内 cluster 表定位到合法 UTF-8 字节偏移；落点若在
+  /// 正文内链区间内回填 `link`，点在插图矩形内回填 `image`（资源 key）。
+  RrkHitInfo hitTestInfo(int chapterId, int pageIndex, double x, double y,
+      RrkStyle style, RrkViewport viewport) {
+    _check();
+    final b = _bindings;
+    final outPtr = malloc<Pointer<Uint8>>();
+    final outLen = malloc<IntPtr>();
+    try {
+      final code = b.hitTest(
+          _handle, chapterId, pageIndex, x, y, style.handle, viewport.handle, outPtr, outLen);
+      if (code != 0) _throwCode(code);
+      final json = RrkEngine._takeBuffer(b, outPtr.value, outLen.value) ?? '{}';
+      final m = jsonDecode(json) as Map<String, dynamic>;
+      final range = (m['range'] as List?) ?? const [0, 0];
+      return RrkHitInfo._(
+          m['offset'] as int,
+          m['line'] as int,
+          range[0] as int,
+          range[1] as int,
+          m['link'] as String?,
+          m['image'] as String?);
+    } finally {
+      malloc.free(outPtr);
+      malloc.free(outLen);
+    }
+  }
+
+  /// 选区/搜索高亮/划线笔记矩形反查（ABI 14）：给定章内 UTF-8 字节区间
+  /// `[startByte, endByte)`，返回它在目标页上的包围矩形列表。跨页选区逐页调用。
+  List<RrkRect> rectsForRange(int chapterId, int pageIndex, int startByte, int endByte,
+      RrkStyle style, RrkViewport viewport) {
+    _check();
+    final b = _bindings;
+    final outPtr = malloc<Pointer<Uint8>>();
+    final outLen = malloc<IntPtr>();
+    try {
+      final code = b.rectsForRange(_handle, chapterId, pageIndex, startByte, endByte,
+          style.handle, viewport.handle, outPtr, outLen);
+      if (code != 0) _throwCode(code);
+      final json = RrkEngine._takeBuffer(b, outPtr.value, outLen.value) ?? '[]';
+      return (jsonDecode(json) as List<dynamic>)
+          .map((e) => RrkRect._(
+              (e['x'] as num).toDouble(),
+              (e['y'] as num).toDouble(),
+              (e['w'] as num).toDouble(),
+              (e['h'] as num).toDouble(),
+              e['line'] as int))
+          .toList();
     } finally {
       malloc.free(outPtr);
       malloc.free(outLen);

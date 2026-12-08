@@ -94,6 +94,8 @@
 |------|------|
 | `rrk_style_create(font, size, lh, indent, align)` | 创建样式句柄（**0 = 失败**，错误详情仍走 `rrk_last_error`）；`rrk_style_destroy` 释放 |
 | `rrk_style_set_font_family` / `_font_size` / `_line_height` / `_para_indent_em` / `_align` | 改样式字段——**加新样式字段 = 加 setter，四个出口签名不动**（这正是句柄化的目的） |
+| `rrk_style_set_para_spacing_em` / `_letter_spacing` / `_page_padding`（v14） | 段落间距 / 字间距 / 页面四边内边距 |
+| `rrk_register_font_bytes(data, len)`（v14） | 宿主与内核注册同一份字体字节，消除 Flutter/Parley 跨引擎字宽差异 |
 | `rrk_viewport_create(w, h, dpr)` / `rrk_viewport_destroy` | 创建/释放视口句柄 |
 | `rrk_viewport_set_size` / `_set_dpr` | 改视口（窗口旋转 / 分屏，不重建句柄） |
 
@@ -115,3 +117,4 @@
 | UTF-16 偏移 | code unit（Dart/JS/Java/Swift 字符串索引） | `rrk_map_offsets`（代理对安全） |
 | 语义坐标 | `(chapter, 章内字节偏移)` | `rrk_locate` / `rrk_progress_of` 互转（估算口径，进度条用；精确定位用 `page_at`/`hit_test`） |
 | 页坐标 | `(page_index, 页内 x/y, 逻辑像素)` | `rrk_hit_test` / `rrk_page_at` |
+| 选区矩形 | 章内字节区间 → 页内 `{x,y,w,h,line}` | `rrk_rects_for_range`（v14，跨页选区逐页调用） |

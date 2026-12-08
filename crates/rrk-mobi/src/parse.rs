@@ -63,6 +63,11 @@ impl MobiContainer {
     /// 批次 5 深改：原先返回 `&[u8]`（借自整包 `bytes`），现按偏移从
     /// `src.read_at` 拉取——**不驻留整包**，读完即弃。峰值内存 = 单条记录。
     pub fn record(&self, index: usize) -> RrkResult<Vec<u8>> {
+        self.record_prefix(index, usize::MAX)
+    }
+
+    /// 只读记录前缀（图片尺寸探测等只需头部时避免整张图入堆）。
+    pub fn record_prefix(&self, index: usize, max: usize) -> RrkResult<Vec<u8>> {
         let start = *self
             .record_offsets
             .get(index)
@@ -75,7 +80,7 @@ impl MobiContainer {
         if end <= start || end as u64 > self.src.len() {
             return Err(RrkError::corrupt(format!("MOBI: 记录范围非法 {index}")));
         }
-        self.src.read_at(start as u64, end - start)
+        self.src.read_at(start as u64, (end - start).min(max))
     }
 
     /// EXTH 文本值（UTF-8 优先，失败退 latin1）。

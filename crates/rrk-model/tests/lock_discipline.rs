@@ -30,7 +30,11 @@ fn no_lock_unwrap_in_workspace_sources() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     collect_rs(&root.join("crates"), &mut files);
-    assert!(files.len() >= 20, "源码扫描数量异常（解析失效？）: {}", files.len());
+    assert!(
+        files.len() >= 20,
+        "源码扫描数量异常（解析失效？）: {}",
+        files.len()
+    );
 
     let mut bad = Vec::new();
     for f in &files {
@@ -55,10 +59,14 @@ fn no_lock_unwrap_in_workspace_sources() {
 #[test]
 fn ffi_panic_red_line_scope_is_explicit() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let src = std::fs::read_to_string(root.join("crates/rrk-ffi/src/lib.rs"))
-        .expect("读取 rrk-ffi 源码");
+    let src =
+        std::fs::read_to_string(root.join("crates/rrk-ffi/src/lib.rs")).expect("读取 rrk-ffi 源码");
+    // rustfmt 会把长属性拆成多行：按 token 归一后比对，避免门禁因格式化误报。
+    let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        src.contains("#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]"),
+        compact.contains(
+            "#![cfg_attr(not(test),deny(clippy::unwrap_used,clippy::expect_used,clippy::panic))]"
+        ),
         "rrk-ffi 的 panic 红线声明被改动：CI 的 `-p rrk-ffi` deny 与源码声明必须同时存在"
     );
 }

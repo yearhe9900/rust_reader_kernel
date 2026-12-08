@@ -20,7 +20,10 @@ use rrk_model::{
 #[derive(Debug, Clone)]
 pub enum ContentSource {
     Path(PathBuf),
-    Bytes { name: Option<String>, data: Arc<[u8]> },
+    Bytes {
+        name: Option<String>,
+        data: Arc<[u8]>,
+    },
 }
 
 impl ContentSource {
@@ -29,7 +32,10 @@ impl ContentSource {
     }
 
     pub fn from_bytes(name: Option<String>, data: impl Into<Arc<[u8]>>) -> Self {
-        ContentSource::Bytes { name, data: data.into() }
+        ContentSource::Bytes {
+            name,
+            data: data.into(),
+        }
     }
 
     /// 取用于嗅探的文件名。
@@ -60,7 +66,7 @@ impl ContentSource {
         }
     }
 
-    /// 内容指纹（**流式**：峰值内存 = 1 MiB 块，与文件大小无关）。
+    /// 内容指纹（大文件稀疏采样；小文件流式全量，峰值内存 = 1 MiB 块）。
     ///
     /// 与 [`content_fingerprint`]（整包）**同值**——路径源与内存源共享缓存键。
     pub fn content_fingerprint(&self) -> RrkResult<u64> {
@@ -75,7 +81,8 @@ impl ContentSource {
         match self {
             ContentSource::Path(p) => {
                 let bytes = std::fs::read(p).map_err(|e| {
-                    RrkError::io(format!("读取文件失败: {}", p.display())).with_context(e.to_string())
+                    RrkError::io(format!("读取文件失败: {}", p.display()))
+                        .with_context(e.to_string())
                 })?;
                 Ok(bytes.into())
             }
@@ -114,18 +121,25 @@ impl From<&Path> for ContentSource {
 
 /// `BookMeta::content_hash` 的**唯一来源**（所有格式统一）。
 ///
-/// 与旧口径（只取前 1MB）的区别：**全量参与**。`content_hash` 同时是内容级
-/// 缓存与 open 索引缓存的 key；只采样文件头部时，修改书后半部分的正文不会让
-/// 缓存失效，重开会命中旧章表/旧章文本（用户读到旧内容）。文件此时已由
-/// `read_all` 全量驻留，一次线性 FNV 扫描不引入额外内存，且保证
-/// 「任意字节变动 → 指纹变」。
+/// 小文件（≤ 4 MiB）仍全量参与 FNV；大文件改为**稀疏采样**（长度 + 头/中/尾
+/// 各 64 KiB），避免移动端打开 1~2 GB CBZ/EPUB 时为了缓存键全盘顺序读数秒。
+/// 采样口径与 [`rrk_source::fingerprint_of`] 完全一致：路径源与内存源共享缓存键。
 ///
-/// 长度前缀消除「内容相同但长度不同」的平凡歧义。非密码学用途：只作缓存
-/// 失效键，不作完整性/防篡改校验。EPUB/CBZ 同样走本函数而**不用** zip
-/// 中央目录的 CRC 列表：脏书可能不填或未更新 CRC，会让「改正文但 CRC 不变」
-/// 重新漏判——全量字节是唯一能保证「任意字节变动必失效」的口径。
+/// 代价：长度不变且恰好只改动了非采样区间的文件，可能复用旧缓存。缓存层仍有
+/// 内容级/布局级 schema 校验与磁盘 LRU；需要强失效的宿主可在书文件 mtime 变化
+/// 时自行清理缓存目录。非密码学用途：只作缓存失效键，不作完整性/防篡改校验。
+///
+/// 长度前缀消除「内容相同但长度不同」的平凡歧义。
 pub fn content_fingerprint(data: &[u8]) -> u64 {
-    let h = fnv1a64_update(FNV_INIT, &(data.len() as u64).to_le_bytes());
+    let total = data.len() as u64;
+    let mut h = fnv1a64_update(FNV_INIT, &total.to_le_bytes());
+    if let Some(ranges) = rrk_model::fingerprint_sample_ranges(total) {
+        for (off, len) in ranges {
+            let start = off as usize;
+            h = fnv1a64_update(h, &data[start..start + len]);
+        }
+        return h;
+    }
     fnv1a64_update(h, data)
 }
 
@@ -220,7 +234,8 @@ impl IndexCache for MemIndexCache {
         if got.is_some() {
             self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {
-            self.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         got
     }

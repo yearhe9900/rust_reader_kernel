@@ -49,6 +49,11 @@ struct Cleaner {
     heading_level: Option<u8>,
     bold_depth: u32,
     italic_depth: u32,
+    underline_depth: u32,
+    strike_depth: u32,
+    sup_depth: u32,
+    sub_depth: u32,
+    pre_depth: u32,
     skip_depth: u32,
     /// 段内是否已有非空白内容。
     has_content: bool,
@@ -72,11 +77,45 @@ impl Cleaner {
         if self.italic_depth > 0 {
             f |= StyleFlags::ITALIC;
         }
+        if self.underline_depth > 0 {
+            f |= StyleFlags::UNDERLINE;
+        }
+        if self.strike_depth > 0 {
+            f |= StyleFlags::STRIKETHROUGH;
+        }
+        if self.sup_depth > 0 {
+            f |= StyleFlags::SUPERSCRIPT;
+        }
+        if self.sub_depth > 0 {
+            f |= StyleFlags::SUBSCRIPT;
+        }
         StyleFlags(f)
     }
 
     fn push_text(&mut self, raw: &str) {
         if self.skip_depth > 0 {
+            return;
+        }
+        if self.pre_depth > 0 {
+            // `<pre>` 预格式化块：保留原始空格与缩进，按换行切分为独立 Pre 行段落
+            let normalized = raw.replace("\r\n", "\n");
+            let mut parts = normalized.split('\n').peekable();
+            while let Some(part) = parts.next() {
+                if !part.is_empty() {
+                    let start = self.out.text.len() as u32;
+                    self.out.text.push_str(part);
+                    let end = self.out.text.len() as u32;
+                    self.pending.push(Inline::Text {
+                        range: TextRange::new(start, end),
+                        style: self.style(),
+                    });
+                    self.has_content = true;
+                }
+                if parts.peek().is_some() {
+                    self.flush();
+                    self.block_role = rrk_model::ParagraphRole::Pre;
+                }
+            }
             return;
         }
         let t = collapse_ws(raw);
@@ -96,13 +135,17 @@ impl Cleaner {
         }
         let start = self.out.text.len() as u32;
         // 跨标签边界的空格归一：段中且前一节点以空白收尾（或本节点自带前导空白）
-        let need_space = self.has_content && (self.last_was_ws || raw.starts_with(char::is_whitespace));
+        let need_space =
+            self.has_content && (self.last_was_ws || raw.starts_with(char::is_whitespace));
         if need_space {
             self.out.text.push(' ');
         }
         self.out.text.push_str(t);
         let end = self.out.text.len() as u32;
-        self.pending.push(Inline::Text { range: TextRange::new(start, end), style: self.style() });
+        self.pending.push(Inline::Text {
+            range: TextRange::new(start, end),
+            style: self.style(),
+        });
         self.has_content = true;
         self.last_was_ws = raw.ends_with(char::is_whitespace);
     }
@@ -119,14 +162,16 @@ impl Cleaner {
         }
         let inlines = std::mem::take(&mut self.pending);
         self.has_content = false;
-        // 去掉段尾空白
-        if let Some(Inline::Text { range, .. }) = inlines.last() {
-            let r = *range;
-            let end = self.out.text.len() as u32;
-            if end == r.end {
-                let trimmed = self.out.text.trim_end();
-                let new_len = trimmed.len() as u32;
-                self.out.text.truncate(new_len as usize);
+        // 去掉段尾空白（Pre 预格式化块保留原始尾随空格）
+        if role != rrk_model::ParagraphRole::Pre {
+            if let Some(Inline::Text { range, .. }) = inlines.last() {
+                let r = *range;
+                let end = self.out.text.len() as u32;
+                if end == r.end {
+                    let trimmed = self.out.text.trim_end();
+                    let new_len = trimmed.len() as u32;
+                    self.out.text.truncate(new_len as usize);
+                }
             }
         }
         let block = match self.heading_level.take() {
@@ -139,9 +184,11 @@ impl Cleaner {
 
 /// 清洗一段 XHTML/HTML 为统一 Block 流。
 ///
-/// 白名单块级：p / h1..h6 / div / section / li / blockquote / hr / br / img；
-/// 行内样式：strong/b（加粗）、em/i（斜体）；其余标签丢弃但保留文本内容。
-/// `head`/`script`/`style` 整体跳过。blockquote 内文 P0 平铺为段落（Quote 嵌套后置）。
+/// 白名单块级：p / h1..h6 / div / section / li / blockquote / pre / hr / br / img；
+/// 行内样式：strong/b（加粗）、em/i（斜体）、u/ins（下划线）、s/strike/del
+/// （删除线）、sup/sub（上下标）；`pre` 保留原始空格、缩进与换行。
+/// 其余标签丢弃但保留文本内容。`head`/`script`/`style` 整体跳过。
+/// blockquote 内文 P0 平铺为段落（Quote 嵌套后置）。
 pub fn clean_xhtml(html: &str) -> CleanResult {
     let mut c = Cleaner {
         out: CleanResult::default(),
@@ -149,6 +196,11 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
         heading_level: None,
         bold_depth: 0,
         italic_depth: 0,
+        underline_depth: 0,
+        strike_depth: 0,
+        sup_depth: 0,
+        sub_depth: 0,
+        pre_depth: 0,
         skip_depth: 0,
         has_content: false,
         last_was_ws: false,
@@ -159,7 +211,11 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
     for token in tokenize(html) {
         match token {
             Token::Text(t) => c.push_text(&t),
-            Token::Open { name, attrs, self_closing } => {
+            Token::Open {
+                name,
+                attrs,
+                self_closing,
+            } => {
                 // 章内锚点：记录元素 id（或 `<a name>`）→ 当前文本偏移
                 if c.skip_depth == 0 {
                     let anchor_id = attr(&attrs, "id")
@@ -241,9 +297,12 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
                         c.block_role = rrk_model::ParagraphRole::Body;
                     }
                     // 列表/引用/代码/表格：各自带语义角色，排版层默认不缩进。
-                    "li" | "tr" | "td" | "blockquote" | "header" | "footer" | "pre"
-                    | "table" | "ul" | "ol" => {
+                    "li" | "tr" | "td" | "blockquote" | "header" | "footer" | "pre" | "table"
+                    | "ul" | "ol" => {
                         c.flush();
+                        if n == "pre" && !self_closing {
+                            c.pre_depth += 1;
+                        }
                         c.block_role = match n {
                             "li" | "ul" | "ol" => rrk_model::ParagraphRole::List,
                             "blockquote" => rrk_model::ParagraphRole::Quote,
@@ -253,6 +312,10 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
                     }
                     "strong" | "b" => c.bold_depth += 1,
                     "em" | "i" => c.italic_depth += 1,
+                    "u" | "ins" => c.underline_depth += 1,
+                    "s" | "strike" | "del" => c.strike_depth += 1,
+                    "sup" => c.sup_depth += 1,
+                    "sub" => c.sub_depth += 1,
                     "a" => {
                         // 内链旁路：记录 href 与区间起点（跳过 head/script 等忽略区）
                         if c.skip_depth == 0 {
@@ -284,7 +347,12 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
                         }
                     }
                     "p" | "div" | "section" | "article" | "li" | "tr" | "td" | "blockquote"
-                    | "header" | "footer" | "pre" | "table" | "ul" | "ol" => c.flush(),
+                    | "header" | "footer" | "pre" | "table" | "ul" | "ol" => {
+                        if n == "pre" && c.pre_depth > 0 {
+                            c.pre_depth -= 1;
+                        }
+                        c.flush();
+                    }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => c.flush(),
                     "strong" | "b" => {
                         if c.bold_depth > 0 {
@@ -294,6 +362,26 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
                     "em" | "i" => {
                         if c.italic_depth > 0 {
                             c.italic_depth -= 1;
+                        }
+                    }
+                    "u" | "ins" => {
+                        if c.underline_depth > 0 {
+                            c.underline_depth -= 1;
+                        }
+                    }
+                    "s" | "strike" | "del" => {
+                        if c.strike_depth > 0 {
+                            c.strike_depth -= 1;
+                        }
+                    }
+                    "sup" => {
+                        if c.sup_depth > 0 {
+                            c.sup_depth -= 1;
+                        }
+                    }
+                    "sub" => {
+                        if c.sub_depth > 0 {
+                            c.sub_depth -= 1;
                         }
                     }
                     "a" => {
@@ -406,12 +494,19 @@ mod tests {
     /// 常见写法）不得永久开启 skip 栈，导致整章正文被静默丢弃（用户看到空章）。
     #[test]
     fn unclosed_meta_link_keeps_body() {
-        let html = "<html><head><meta charset=\"utf-8\"><link rel=\"stylesheet\" href=\"a.css\"></head>\
+        let html =
+            "<html><head><meta charset=\"utf-8\"><link rel=\"stylesheet\" href=\"a.css\"></head>\
                     <body><p>正文第一段</p><p>第二段</p></body></html>";
         let r = clean_xhtml(html);
         let texts = para_texts(&r);
-        assert!(texts.iter().any(|t| t.contains("正文第一段")), "meta 未闭合不应丢正文: {texts:?}");
-        assert!(texts.iter().any(|t| t.contains("第二段")), "link 未闭合不应丢正文: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("正文第一段")),
+            "meta 未闭合不应丢正文: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("第二段")),
+            "link 未闭合不应丢正文: {texts:?}"
+        );
     }
 
     /// 回归（深审 §三）：行内标签边界的空格不得丢失，否则英文书按标签粘词
@@ -448,22 +543,78 @@ mod tests {
                 })
                 .collect()
         }
-        assert_eq!(indents("<h1>第一章</h1><p>第一段。</p><p>第二段。</p>"), vec![true, true]);
+        assert_eq!(
+            indents("<h1>第一章</h1><p>第一段。</p><p>第二段。</p>"),
+            vec![true, true]
+        );
         // EPUB 章节典型结构：标题 + 正文段 + 行内插图
         assert_eq!(
             indents("<html><body><h1>第一章</h1><p>正文<img src=\"a.png\"/>续</p></body></html>"),
             vec![true, false]
         );
-        assert_eq!(indents("<p>甲<br/>乙</p>"), vec![true, false], "段中换行不应二次缩进");
+        assert_eq!(
+            indents("<p>甲<br/>乙</p>"),
+            vec![true, false],
+            "段中换行不应二次缩进"
+        );
         assert_eq!(
             indents("<p>前<img src=\"a.png\"/>后</p>"),
             vec![true, false],
             "行内图片切段不应二次缩进"
         );
         assert_eq!(
-            indents("<ul><li>列表项</li></ul><blockquote>引用</blockquote><pre>代码</pre><p>正文</p>"),
+            indents(
+                "<ul><li>列表项</li></ul><blockquote>引用</blockquote><pre>代码</pre><p>正文</p>"
+            ),
             vec![false, false, false, true],
             "列表/引用/代码不缩进，正文缩进"
         );
+    }
+
+    #[test]
+    fn pre_preserves_lines_and_indentation() {
+        let html = "<pre>fn main() {\n    let x = 1;\n    println!(\"{}\", x);\n}</pre>";
+        let r = clean_xhtml(html);
+        let texts = para_texts(&r);
+        assert_eq!(
+            texts,
+            vec![
+                "fn main() {",
+                "    let x = 1;",
+                "    println!(\"{}\", x);",
+                "}"
+            ],
+            "pre 块应保留逐行与前导缩进"
+        );
+    }
+
+    #[test]
+    fn inline_extended_style_flags() {
+        let html = "<p>普通<sup>[1]</sup><sub>2</sub><u>下划</u><s>删除</s></p>";
+        let r = clean_xhtml(html);
+        let Block::Paragraph { inlines, .. } = &r.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(inlines.len(), 5);
+        if let Inline::Text { style, .. } = &inlines[1] {
+            assert!(style.is_superscript());
+        } else {
+            panic!();
+        }
+        if let Inline::Text { style, .. } = &inlines[2] {
+            assert!(style.is_subscript());
+        } else {
+            panic!();
+        }
+        if let Inline::Text { style, .. } = &inlines[3] {
+            assert!(style.is_underline());
+        } else {
+            panic!();
+        }
+        if let Inline::Text { style, .. } = &inlines[4] {
+            assert!(style.is_strikethrough());
+        } else {
+            panic!();
+        }
     }
 }

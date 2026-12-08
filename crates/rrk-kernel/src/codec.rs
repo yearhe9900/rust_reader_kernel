@@ -11,7 +11,7 @@ use rrk_model::{
 use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"RRKM";
-const SCHEMA: u32 = 2; // v2: Block::Paragraph 的 indent:bool → 语义角色标签
+const SCHEMA: u32 = 3; // v3: StyleFlags 扩展位（下划线/删除线/上下标）+ pre 保留空白
 
 // ---------------------------------------------------------------------------
 // 写端

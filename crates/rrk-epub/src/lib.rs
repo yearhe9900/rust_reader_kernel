@@ -12,14 +12,19 @@ use rrk_cache::{CacheKey, CacheKind};
 use rrk_format::{BookSource, ContentSource, FormatAdapter, IndexCache, NullIndexCache};
 use rrk_markup::{attr, clean_xhtml, local_name, tokenize, Token};
 use rrk_model::{
-    Block, BookMeta, ChapterContent, ChapterEntry, ChapterId, ChapterKind, FormatId,
-    Inline, Resource, ResourceKey, RrkError, RrkResult, TocNode,
+    Block, BookMeta, ChapterContent, ChapterEntry, ChapterId, ChapterKind, FormatId, Inline,
+    Resource, ResourceKey, RrkError, RrkResult, TocNode,
 };
 use rrk_zip::{ZipArchive, ZipEntry};
 
 mod codec;
 
-const XHTML_TYPES: &[&str] = &["application/xhtml+xml", "text/html", "text/xml", "application/x-dtbook+xml"];
+const XHTML_TYPES: &[&str] = &[
+    "application/xhtml+xml",
+    "text/html",
+    "text/xml",
+    "application/x-dtbook+xml",
+];
 
 /// manifest 条目。
 #[derive(Debug, Clone)]
@@ -113,12 +118,23 @@ fn resolve_key(base_dir: &str, raw: &str) -> String {
     resolve_href(base_dir, raw)
 }
 
-/// 递归归一化块树里的图片 key（块级图片、行内图片、引用块内层）。
-fn resolve_image_keys(blocks: &mut [Block], base_dir: &str) {
+/// 递归归一化块树里的图片 key（块级图片、行内图片、引用块内层），并补全缺失的 size_hint。
+fn resolve_image_keys(blocks: &mut [Block], base_dir: &str, zip: &ZipArchive) {
     for b in blocks {
         match b {
-            Block::Image { key, .. } => key.0 = resolve_key(base_dir, &key.0),
-            Block::Quote { blocks } => resolve_image_keys(blocks, base_dir),
+            Block::Image { key, size_hint, .. } => {
+                key.0 = resolve_key(base_dir, &key.0);
+                if size_hint.is_none() {
+                    if let Some(entry) = zip.entry(&key.0) {
+                        if let Ok(head) = zip.read_prefix(entry, 64 * 1024) {
+                            if let Some(dim) = rrk_image::dimensions(&head) {
+                                *size_hint = Some((dim.width, dim.height));
+                            }
+                        }
+                    }
+                }
+            }
+            Block::Quote { blocks } => resolve_image_keys(blocks, base_dir, zip),
             Block::Heading { inlines, .. } | Block::Paragraph { inlines, .. } => {
                 for i in inlines {
                     if let Inline::Image { key } = i {
@@ -175,7 +191,9 @@ impl EpubBook {
         // spine 章 href 序（建索引不搬内容；同时是缓存章表的校验基线）
         let mut spine_hrefs = Vec::new();
         for idref in &opf.spine {
-            let Some(item) = opf.manifest.get(idref) else { continue };
+            let Some(item) = opf.manifest.get(idref) else {
+                continue;
+            };
             if !XHTML_TYPES.contains(&item.media_type.as_str()) {
                 continue;
             }
@@ -188,51 +206,52 @@ impl EpubBook {
         // open 索引缓存：校验 = 缓存章表须与当前 spine 的 href 序逐项一致
         // （id = 下标），防错配/损坏载荷。
         let key = CacheKey::content(content_hash, CacheKind::OpenEpub);
-        let (entries, toc_raw) = match cache
-            .load(&key)
-            .and_then(|b| codec::decode(&b))
-            .filter(|(entries, _)| {
-                entries.len() == spine_hrefs.len()
-                    && entries.iter().zip(&spine_hrefs).all(|(e, h)| e.href == *h)
-            }) {
-            Some(x) => x,
-            None => {
-                // 章索引：spine 中的可重排文档（权重用条目尺寸估算）
-                let mut entries = Vec::new();
-                let mut href_to_chapter = HashMap::new();
-                for (id, href) in spine_hrefs.iter().enumerate() {
-                    let uncomp = zip.entry(href).map(|e| e.uncomp_size).unwrap_or(0);
-                    let id = id as ChapterId;
-                    href_to_chapter.insert(href.clone(), id);
-                    entries.push(ChapterEntry {
-                        id,
-                        title: None,
-                        href: href.clone(),
-                        byte_range: (0, uncomp),
-                        char_len: (uncomp / 2) as u32, // CJK 估算
-                        kind: ChapterKind::Text,
-                        part: 0,
-                    });
-                }
+        let (entries, toc_raw) =
+            match cache
+                .load(&key)
+                .and_then(|b| codec::decode(&b))
+                .filter(|(entries, _)| {
+                    entries.len() == spine_hrefs.len()
+                        && entries.iter().zip(&spine_hrefs).all(|(e, h)| e.href == *h)
+                }) {
+                Some(x) => x,
+                None => {
+                    // 章索引：spine 中的可重排文档（权重用条目尺寸估算）
+                    let mut entries = Vec::new();
+                    let mut href_to_chapter = HashMap::new();
+                    for (id, href) in spine_hrefs.iter().enumerate() {
+                        let uncomp = zip.entry(href).map(|e| e.uncomp_size).unwrap_or(0);
+                        let id = id as ChapterId;
+                        href_to_chapter.insert(href.clone(), id);
+                        entries.push(ChapterEntry {
+                            id,
+                            title: None,
+                            href: href.clone(),
+                            byte_range: (0, uncomp),
+                            char_len: (uncomp / 2) as u32, // CJK 估算
+                            kind: ChapterKind::Text,
+                            part: 0,
+                        });
+                    }
 
-                // 目录：nav 优先，NCX 回退；用目录标题回填章标题（锚点惰性解析，见 toc()）
-                let toc_raw = build_toc_raw(&zip, &opf, &opf_dir);
-                backfill_titles(&toc_raw, &href_to_chapter, &mut entries);
+                    // 目录：nav 优先，NCX 回退；用目录标题回填章标题（锚点惰性解析，见 toc()）
+                    let toc_raw = build_toc_raw(&zip, &opf, &opf_dir);
+                    backfill_titles(&toc_raw, &href_to_chapter, &mut entries);
 
-                // issue #13：无 nav/NCX 的书，用正文首个最小级标题回填章名——
-                // 限流读前缀（64KB）+ 同一条清洗管线（清洗器对截断输入容错），
-                // 不全量 inflate；前缀内无标题则保持 None（宿主回落占位）。
-                if toc_raw.is_empty() {
-                    for e in entries.iter_mut().filter(|e| e.title.is_none()) {
-                        if let Some(t) = probe_heading_title(&zip, &e.href) {
-                            e.title = Some(t);
+                    // issue #13：无 nav/NCX 的书，用正文首个最小级标题回填章名——
+                    // 限流读前缀（64KB）+ 同一条清洗管线（清洗器对截断输入容错），
+                    // 不全量 inflate；前缀内无标题则保持 None（宿主回落占位）。
+                    if toc_raw.is_empty() {
+                        for e in entries.iter_mut().filter(|e| e.title.is_none()) {
+                            if let Some(t) = probe_heading_title(&zip, &e.href) {
+                                e.title = Some(t);
+                            }
                         }
                     }
+                    cache.save(&key, &codec::encode(&entries, &toc_raw));
+                    (entries, toc_raw)
                 }
-                cache.save(&key, &codec::encode(&entries, &toc_raw));
-                (entries, toc_raw)
-            }
-        };
+            };
 
         // href → 章 id 反查表（O(章数) 重建，便宜）
         let href_to_chapter: HashMap<String, ChapterId> =
@@ -242,7 +261,8 @@ impl EpubBook {
             .title
             .clone()
             .or_else(|| {
-                src.name().map(|n| n.rsplit_once('.').map(|(s, _)| s).unwrap_or(n).to_string())
+                src.name()
+                    .map(|n| n.rsplit_once('.').map(|(s, _)| s).unwrap_or(n).to_string())
             })
             .unwrap_or_else(|| "未命名".to_string());
 
@@ -294,7 +314,9 @@ impl EpubBook {
         let mut out = Vec::new();
         for r in raws {
             let path = normalize_path(r.href.split('#').next().unwrap_or(""));
-            let Some(&chapter) = self.href_to_chapter.get(&path) else { continue };
+            let Some(&chapter) = self.href_to_chapter.get(&path) else {
+                continue;
+            };
             let anchor = match r.href.split_once('#') {
                 Some((_, frag)) if !frag.is_empty() => {
                     if !cache.contains_key(&chapter) {
@@ -335,7 +357,7 @@ impl EpubBook {
         // 图片 key 出口契约 = 包内绝对路径：清洗层保留的是文档里的原始 `src`
         // （相对**文档**目录），在出口统一归一化，宿主可直接拿去 `load_resource`。
         let base = dir_of(&entry.name);
-        resolve_image_keys(&mut cleaned.blocks, &base);
+        resolve_image_keys(&mut cleaned.blocks, &base, &self.zip);
         // 内链出口契约：路径部分按文档目录归一化为包内绝对路径，`#frag` 原样保留。
         for l in &mut cleaned.links {
             l.href = resolve_link_href(&base, &l.href);
@@ -430,7 +452,11 @@ fn parse_opf(opf_xml: &str) -> OpfData {
 
     for t in tokenize(opf_xml) {
         match t {
-            Token::Open { name, attrs, self_closing } => {
+            Token::Open {
+                name,
+                attrs,
+                self_closing,
+            } => {
                 match local_name(&name) {
                     "title" | "creator" | "language" | "description" => {
                         ctx = Some(local_name(&name).to_string());
@@ -451,8 +477,12 @@ fn parse_opf(opf_xml: &str) -> OpfData {
                                 ManifestItem {
                                     id: id.to_string(),
                                     href: href.to_string(),
-                                    media_type: attr(&attrs, "media-type").unwrap_or("").to_string(),
-                                    properties: attr(&attrs, "properties").unwrap_or("").to_string(),
+                                    media_type: attr(&attrs, "media-type")
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    properties: attr(&attrs, "properties")
+                                        .unwrap_or("")
+                                        .to_string(),
                                 },
                             );
                         }
@@ -505,7 +535,10 @@ fn parse_opf(opf_xml: &str) -> OpfData {
                 _ => {}
             },
             Token::Close(name) => {
-                if matches!(local_name(&name), "title" | "creator" | "language" | "description") {
+                if matches!(
+                    local_name(&name),
+                    "title" | "creator" | "language" | "description"
+                ) {
                     ctx = None;
                 }
             }
@@ -514,7 +547,11 @@ fn parse_opf(opf_xml: &str) -> OpfData {
 
     // 封面回退：manifest properties=cover-image
     if data.cover_id.is_none() {
-        if let Some(item) = data.manifest.values().find(|i| i.properties.contains("cover-image")) {
+        if let Some(item) = data
+            .manifest
+            .values()
+            .find(|i| i.properties.contains("cover-image"))
+        {
             data.cover_id = Some(item.id.clone());
         }
     }
@@ -552,7 +589,9 @@ fn probe_heading_title(zip: &ZipArchive, href: &str) -> Option<String> {
     let cleaned = clean_xhtml(&s);
     let mut best: Option<(u8, String)> = None;
     for b in &cleaned.blocks {
-        let Block::Heading { level, inlines } = b else { continue };
+        let Block::Heading { level, inlines } = b else {
+            continue;
+        };
         let mut text = String::new();
         for i in inlines {
             if let Inline::Text { range, .. } = i {
@@ -620,7 +659,11 @@ fn build_toc_raw(zip: &Arc<ZipArchive>, opf: &OpfData, opf_dir: &str) -> Vec<Toc
         }
     }
     // NCX：media-type
-    if let Some(item) = opf.manifest.values().find(|i| i.media_type == "application/x-dtbncx+xml") {
+    if let Some(item) = opf
+        .manifest
+        .values()
+        .find(|i| i.media_type == "application/x-dtbncx+xml")
+    {
         let href = resolve_href(opf_dir, &item.href);
         if let Some(entry) = zip.entry(&href) {
             if let Ok(xml) = zip.read_string(entry) {
@@ -652,7 +695,7 @@ fn build_toc_raw(zip: &Arc<ZipArchive>, opf: &OpfData, opf_dir: &str) -> Vec<Toc
 fn parse_nav_toc(xml: &str) -> Vec<TocRaw> {
     let mut root: Vec<TocRaw> = Vec::new();
     let mut levels: Vec<Vec<TocRaw>> = Vec::new(); // 嵌套 ol 层级
-    // nav 栈：true = toc nav（内层内容计入目录）；false = landmarks 等（跳过）
+                                                   // nav 栈：true = toc nav（内层内容计入目录）；false = landmarks 等（跳过）
     let mut navs: Vec<bool> = Vec::new();
     let in_toc = |navs: &Vec<bool>| matches!(navs.last(), Some(true));
     let mut pending: Option<String> = None; // 当前 <a> 的 href
@@ -688,7 +731,11 @@ fn parse_nav_toc(xml: &str) -> Vec<TocRaw> {
                     if let Some(href) = pending.take() {
                         let title = title.trim().to_string();
                         if !title.is_empty() {
-                            let item = TocRaw { title, href, children: Vec::new() };
+                            let item = TocRaw {
+                                title,
+                                href,
+                                children: Vec::new(),
+                            };
                             match levels.last_mut() {
                                 Some(level) => level.push(item),
                                 None => root.push(item),
@@ -795,10 +842,16 @@ impl FormatAdapter for EpubAdapter {
             return 0;
         }
         let window = &head[..head.len().min(200)];
-        if window.windows(28).any(|w| w == b"mimetypeapplication/epub+zip") {
+        if window
+            .windows(28)
+            .any(|w| w == b"mimetypeapplication/epub+zip")
+        {
             return 95;
         }
-        if name.map(|n| n.to_ascii_lowercase().ends_with(".epub")).unwrap_or(false) {
+        if name
+            .map(|n| n.to_ascii_lowercase().ends_with(".epub"))
+            .unwrap_or(false)
+        {
             return 80;
         }
         0 // zip 容器但无 epub 特征（如 CBZ）——不认领，留给正确格式或明确报错
@@ -918,7 +971,11 @@ mod tests {
         for &b in data {
             c ^= u32::from(b);
             for _ in 0..8 {
-                c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
             }
         }
         !c
@@ -1080,8 +1137,14 @@ mod tests {
     /// #1：内链 href 归一化——路径按文档目录解析为包内绝对路径，fragment 原样保留。
     #[test]
     fn link_href_normalized_fragment_preserved() {
-        assert_eq!(resolve_link_href("OEBPS/text", "ch2.xhtml#s1"), "OEBPS/text/ch2.xhtml#s1");
-        assert_eq!(resolve_link_href("OEBPS/text", "../images/a.png"), "OEBPS/images/a.png");
+        assert_eq!(
+            resolve_link_href("OEBPS/text", "ch2.xhtml#s1"),
+            "OEBPS/text/ch2.xhtml#s1"
+        );
+        assert_eq!(
+            resolve_link_href("OEBPS/text", "../images/a.png"),
+            "OEBPS/images/a.png"
+        );
         assert_eq!(resolve_link_href("OEBPS/text", "#note1"), "#note1");
     }
 
@@ -1168,16 +1231,22 @@ mod tests {
         );
         // h1 仍在正文块序列里（v9 部件流按 type 过滤是宿主职责，内核不删块）
         let content = book.load_chapter(0).unwrap();
-        assert!(content
-            .blocks
-            .iter()
-            .any(|b| matches!(b, Block::Heading { level: 1, .. })), "h1 应保留在块流");
+        assert!(
+            content
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Heading { level: 1, .. })),
+            "h1 应保留在块流"
+        );
     }
 
     #[test]
     fn tocless_book_without_heading_keeps_none() {
         let book = book_with(OPF_NO_COVER_META, CH1_NO_IMG, &[]);
-        assert_eq!(book.entries[0].title, None, "无标题应回 None（宿主回落占位）");
+        assert_eq!(
+            book.entries[0].title, None,
+            "无标题应回 None（宿主回落占位）"
+        );
     }
 
     #[test]
@@ -1260,7 +1329,11 @@ mod tests {
         );
         let cache = MemIndexCache::new();
         let a = EpubBook::parse_with_cache(&src, &cache).unwrap();
-        assert_eq!((cache.hits(), cache.misses()), (0, 1), "首次应 miss 并写缓存");
+        assert_eq!(
+            (cache.hits(), cache.misses()),
+            (0, 1),
+            "首次应 miss 并写缓存"
+        );
         let b = EpubBook::parse_with_cache(&src, &cache).unwrap();
         assert_eq!((cache.hits(), cache.misses()), (1, 1), "重开应命中");
         assert_eq!(a.entries, b.entries, "章表应与冷构建一致");
@@ -1281,7 +1354,11 @@ mod tests {
 </body></html>"#;
         let items = parse_nav_toc(xml);
         let titles: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(titles, vec!["第一章", "无type宽容"], "landmarks/page-list 应被过滤: {titles:?}");
+        assert_eq!(
+            titles,
+            vec!["第一章", "无type宽容"],
+            "landmarks/page-list 应被过滤: {titles:?}"
+        );
     }
 
     /// 批次 5（深审 B1 ②）：**路径源与内存源的指纹必须同值**——
@@ -1291,7 +1368,10 @@ mod tests {
         let bytes = build_zip(&[
             ("META-INF/container.xml", CONTAINER.as_bytes()),
             ("OEBPS/content.opf", OPF.as_bytes()),
-            ("OEBPS/text/ch1.xhtml", "<html><body><p>测试</p></body></html>".as_bytes()),
+            (
+                "OEBPS/text/ch1.xhtml",
+                "<html><body><p>测试</p></body></html>".as_bytes(),
+            ),
         ]);
         let dir = std::env::temp_dir().join("rrk_epub_fp");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1324,7 +1404,10 @@ mod tests {
         let bytes = build_zip(&[
             ("META-INF/container.xml", CONTAINER.as_bytes()),
             ("OEBPS/content.opf", OPF.as_bytes()),
-            ("OEBPS/text/ch1.xhtml", "<html><body><p>测试正文</p></body></html>".as_bytes()),
+            (
+                "OEBPS/text/ch1.xhtml",
+                "<html><body><p>测试正文</p></body></html>".as_bytes(),
+            ),
             ("OEBPS/images/pic.png", b"\x89PNG-fake"),
         ]);
         let dir = std::env::temp_dir().join("rrk_epub_path");
@@ -1340,7 +1423,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(from_path.meta().content_hash, from_mem.meta().content_hash);
-        assert_eq!(from_path.chapters().unwrap().len(), from_mem.chapters().unwrap().len());
+        assert_eq!(
+            from_path.chapters().unwrap().len(),
+            from_mem.chapters().unwrap().len()
+        );
         let a = from_path.load_chapter(0).unwrap();
         let b = from_mem.load_chapter(0).unwrap();
         assert_eq!(a.text, b.text, "路径开书与内存开书的正文必须一致");
@@ -1376,12 +1462,18 @@ mod tests {
             )
         };
         let a = EpubBook::parse_with_cache(&mk(epub_with_body("原文内容")), &cache).unwrap();
-        let b = EpubBook::parse_with_cache(&mk(epub_with_body("改动之后的正文内容")), &cache).unwrap();
+        let b =
+            EpubBook::parse_with_cache(&mk(epub_with_body("改动之后的正文内容")), &cache).unwrap();
         assert_ne!(
-            a.meta().content_hash, b.meta().content_hash,
+            a.meta().content_hash,
+            b.meta().content_hash,
             "OPF 不变、正文改动也必须让 content_hash 改变"
         );
-        assert_eq!((cache.hits(), cache.misses()), (0, 2), "改过内容不得命中旧 open 索引");
+        assert_eq!(
+            (cache.hits(), cache.misses()),
+            (0, 2),
+            "改过内容不得命中旧 open 索引"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1446,12 +1538,19 @@ mod tests {
         nav.push_str("</ol></nav></body></html>");
 
         let mut owned: Vec<(String, Vec<u8>)> = vec![
-            ("META-INF/container.xml".into(), CONTAINER.as_bytes().to_vec()),
+            (
+                "META-INF/container.xml".into(),
+                CONTAINER.as_bytes().to_vec(),
+            ),
             ("OEBPS/content.opf".into(), opf.into_bytes()),
             ("OEBPS/nav.xhtml".into(), nav.into_bytes()),
         ];
         for i in 0..CORPUS_CHAPTERS {
-            let extra = if i == CORPUS_CHAPTERS - 1 { last_extra } else { "" };
+            let extra = if i == CORPUS_CHAPTERS - 1 {
+                last_extra
+            } else {
+                ""
+            };
             owned.push((
                 format!("OEBPS/text/ch{i}.xhtml"),
                 corpus_chapter(i, extra).into_bytes(),
@@ -1481,7 +1580,11 @@ mod tests {
         let book = EpubBook::parse_with_cache(&src, &cache).unwrap();
 
         let chapters = book.chapters().unwrap();
-        assert_eq!(chapters.len(), CORPUS_CHAPTERS, "章表必须覆盖全部 spine 条目");
+        assert_eq!(
+            chapters.len(),
+            CORPUS_CHAPTERS,
+            "章表必须覆盖全部 spine 条目"
+        );
         assert!(chapters.iter().enumerate().all(|(i, e)| e.id as usize == i));
 
         let toc = book.toc().unwrap();
@@ -1495,18 +1598,27 @@ mod tests {
 
         for id in [0usize, 1, CORPUS_CHAPTERS / 2, CORPUS_CHAPTERS - 1] {
             let c = book.load_chapter(id as u32).unwrap();
-            assert!(c.text.contains(&format!("第 {id} 章的正文")), "章 #{id} 正文错位");
+            assert!(
+                c.text.contains(&format!("第 {id} 章的正文")),
+                "章 #{id} 正文错位"
+            );
             assert!(!c.link_ranges.is_empty(), "章 #{id} 应有内链区间");
             for l in &c.link_ranges {
                 let (s, e) = (l.range.start as usize, l.range.end as usize);
-                assert!(s <= e && e <= c.text.len(), "章 #{id} 内链区间越界: {s}..{e}");
+                assert!(
+                    s <= e && e <= c.text.len(),
+                    "章 #{id} 内链区间越界: {s}..{e}"
+                );
                 assert!(
                     c.text.is_char_boundary(s) && c.text.is_char_boundary(e),
                     "章 #{id} 内链区间落在非法 UTF-8 边界: {s}..{e}"
                 );
                 assert!(l.href.contains(".xhtml"), "href 归一化异常: {}", l.href);
             }
-            assert!(c.blocks.iter().any(|b| matches!(b, Block::Paragraph { .. })));
+            assert!(c
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph { .. })));
         }
 
         // open 索引缓存往返：重开命中，章表 / 目录树与冷构建逐字一致
