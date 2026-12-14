@@ -160,9 +160,12 @@ impl Cleaner {
             self.has_content = false;
             return;
         }
-        let inlines = std::mem::take(&mut self.pending);
+        let mut inlines = std::mem::take(&mut self.pending);
         self.has_content = false;
-        // 去掉段尾空白（Pre 预格式化块保留原始尾随空格）
+        // 去掉段尾空白（Pre 预格式化块保留原始尾随空格）。
+        // ⚠️ 裁剪后必须回写最后一条 inline 的 range——否则 range.end 越过
+        // text.len()（fuzz markup_clean「inline 区间越界」根因：`<pre>` 内
+        // 触发的 flush 可能按非 Pre 角色裁掉整段空白，text 变空而 range 仍在）。
         if role != rrk_model::ParagraphRole::Pre {
             if let Some(Inline::Text { range, .. }) = inlines.last() {
                 let r = *range;
@@ -171,8 +174,26 @@ impl Cleaner {
                     let trimmed = self.out.text.trim_end();
                     let new_len = trimmed.len() as u32;
                     self.out.text.truncate(new_len as usize);
+                    if let Some(Inline::Text { range, .. }) = inlines.last_mut() {
+                        if range.end > new_len {
+                            let start = range.start.min(new_len);
+                            *range = rrk_model::TextRange::new(start, new_len);
+                        }
+                    }
+                    // 整段被裁空的尾部 inline 丢弃（start == end）。
+                    if matches!(
+                        inlines.last(),
+                        Some(Inline::Text { range, .. }) if range.start >= range.end
+                    ) {
+                        inlines.pop();
+                    }
                 }
             }
+        }
+        // 裁剪后整块无可见内容 → 不产出空段落（text 已无对应字节）。
+        if inlines.is_empty() && self.out.text.is_empty() {
+            self.has_content = false;
+            return;
         }
         let block = match self.heading_level.take() {
             Some(level) => Block::Heading { level, inlines },
@@ -401,7 +422,7 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
         }
     }
     c.flush();
-    // 段尾空白裁剪可能让已记录的内链区间越界：夹到文本长度并丢弃空区间。
+    // 段尾空白裁剪可能让已记录的内链 / inline 区间越界：夹到文本长度并丢弃空区间。
     let len = c.out.text.len() as u32;
     for l in &mut c.out.links {
         if l.range.end > len {
@@ -409,6 +430,24 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
         }
     }
     c.out.links.retain(|l| l.range.end > l.range.start);
+    for b in &mut c.out.blocks {
+        let inlines = match b {
+            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => inlines,
+            _ => continue,
+        };
+        for i in inlines.iter_mut() {
+            if let Inline::Text { range, .. } = i {
+                if range.end > len {
+                    let start = range.start.min(len);
+                    *range = TextRange::new(start, len);
+                }
+            }
+        }
+        inlines.retain(|i| match i {
+            Inline::Text { range, .. } => range.start < range.end,
+            _ => true,
+        });
+    }
     c.out
 }
 
@@ -615,6 +654,90 @@ mod tests {
             assert!(style.is_strikethrough());
         } else {
             panic!();
+        }
+    }
+}
+
+#[cfg(test)]
+mod fuzz_regress {
+    use super::*;
+
+    /// fuzz markup_clean「inline 区间越界」回归：段尾空白裁剪后
+    /// 最后一条 inline 的 range 必须跟着收，不得越过 text.len()。
+    #[test]
+    fn inline_range_not_past_text_after_trailing_trim() {
+        // 真根因：`<pre>` 首行在 flush 时 block_role 尚未置 Pre，
+        // 走了非 Pre 的段尾裁剪却不回写 inline range → 越界。
+        let r = clean_xhtml("<pre>line1 \nline2</pre>");
+        let len = r.text.len() as u32;
+        for b in &r.blocks {
+            if let Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } = b {
+                for i in inlines {
+                    if let Inline::Text { range, .. } = i {
+                        assert!(
+                            range.end <= len,
+                            "inline 区间越界: {:?} > {} (text={:?})",
+                            range,
+                            len,
+                            r.text
+                        );
+                    }
+                }
+            }
+        }
+        // 链接同口径
+        for l in &r.links {
+            assert!(l.range.end <= len, "link 区间越界");
+        }
+    }
+
+    /// brute-force 最小复现集（fuzz markup_clean 真实崩溃形态）：
+    /// `<pre>` 内立刻闭合/换行触发 flush → 按非 Pre 角色裁掉整段空白，
+    /// text 变空而 inline range 仍指旧 end。
+    #[test]
+    fn pre_flush_trim_keeps_inline_in_bounds() {
+        for html in [
+            "<pre><p> ",
+            "<pre><p>&nbsp;",
+            "<pre></p> ",
+            "<pre><br> ",
+            "a<pre><p> ",
+        ] {
+            let r = clean_xhtml(html);
+            let len = r.text.len() as u32;
+            for b in &r.blocks {
+                if let Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } = b {
+                    for i in inlines {
+                        if let Inline::Text { range, .. } = i {
+                            assert!(
+                                range.end <= len && range.start <= range.end,
+                                "html={:?} range={:?} len={} text={:?}",
+                                html,
+                                range,
+                                len,
+                                r.text
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_space_only_paragraph_no_oob() {
+        // need_space 路径：前段以空白收尾标记 + 下一段实体空格
+        let r = clean_xhtml("<p>foo <span> </span>bar&nbsp;</p>");
+        let len = r.text.len() as u32;
+        for b in &r.blocks {
+            if let Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } = b {
+                for i in inlines {
+                    if let Inline::Text { range, .. } = i {
+                        assert!(range.end <= len, "OOB {:?} > {}", range, len);
+                        assert!(range.start <= range.end);
+                    }
+                }
+            }
         }
     }
 }
