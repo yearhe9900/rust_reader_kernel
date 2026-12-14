@@ -13,6 +13,7 @@ mod huffcdic;
 mod palmdoc;
 mod parse;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use huffcdic::HuffCdic;
@@ -21,7 +22,7 @@ use parse::{MobiContainer, COMPRESSION_HUFF_CDIC, COMPRESSION_NONE, COMPRESSION_
 
 use rrk_cache::{CacheKey, CacheKind};
 use rrk_format::{BookSource, ContentSource, FormatAdapter, IndexCache, NullIndexCache};
-use rrk_markup::{attr, clean_xhtml, local_name, tokenize, CleanResult, Token};
+use rrk_markup::{attr, clean_xhtml, local_name, tokenize, Token};
 use rrk_model::{
     Block, BookMeta, ChapterContent, ChapterEntry, ChapterId, ChapterKind, FormatId, Resource,
     ResourceKey, RrkError, RrkErrorKind, RrkResult, TocNode,
@@ -40,7 +41,8 @@ pub struct MobiBook {
     meta: BookMeta,
     container: MobiContainer,
     /// 解压后的正文 HTML 流（UTF-8 字节）。
-    text: Arc<[u8]>,
+    /// 装配后正文（Q1：持 Vec 避免 Arc::from 整份再拷；无跨句柄共享需求）。
+    text: Vec<u8>,
     /// 章切分的字节范围（切片互不重叠、按序覆盖全书）。
     spans: Vec<(usize, usize)>,
     entries: Vec<ChapterEntry>,
@@ -79,38 +81,62 @@ fn assemble_text(c: &MobiContainer) -> RrkResult<Vec<u8>> {
         None
     };
 
-    let mut raw_concat = Vec::new();
-    let mut decoded = Vec::new();
+    // 单缓冲装配（Q1）：只保留解压结果一份正文。
+    // - 无压缩：直接 extend，不再 raw.to_vec() 中转；
+    // - 预分配 textLength（规范口径 = 解压后长度），避免 Vec 倍增把峰值抬到 2×；
+    // - 脏书兜底（声明压缩实为明文）仅在解压结果 UTF-8 合法率 < 1 时回拼原始流对比，
+    //   正常书（解压即合法 UTF-8）永不建第二份。
+    let predicted = if c.text_length > 0 {
+        (c.text_length as usize).min(MAX_TEXT_BYTES)
+    } else {
+        0
+    };
+    let mut decoded = Vec::with_capacity(predicted);
+    {
+    }
     for i in 0..c.text_record_count as usize {
         let raw = c.record(i + 1)?;
         let raw = remove_trailing_entries(&raw, c.trailing_flags);
-        raw_concat.extend_from_slice(raw);
-        let chunk = match c.compression {
-            COMPRESSION_NONE => raw.to_vec(),
-            COMPRESSION_PALMDOC => decompress_palmdoc(raw),
-            COMPRESSION_HUFF_CDIC => huff.as_mut().expect("huff loaded").unpack(raw)?,
+        match c.compression {
+            COMPRESSION_NONE => decoded.extend_from_slice(raw),
+            COMPRESSION_PALMDOC => {
+                let chunk = decompress_palmdoc(raw);
+                decoded.extend_from_slice(&chunk);
+            }
+            COMPRESSION_HUFF_CDIC => {
+                let chunk = huff.as_mut().expect("huff loaded").unpack(raw)?;
+                decoded.extend_from_slice(&chunk);
+            }
             other => {
                 return Err(RrkError::new(
                     RrkErrorKind::UnsupportedFormat,
                     format!("MOBI: 未知压缩方式 {other}"),
                 ))
             }
-        };
-        decoded.extend_from_slice(&chunk);
+        }
         if decoded.len() > MAX_TEXT_BYTES {
             return Err(RrkError::corrupt("MOBI: 正文解压总量超限"));
         }
+        if i == 0 || i + 1 == c.text_record_count as usize {
+        }
     }
 
-    // 脏书兜底（实测口径）：声明压缩但实际未压缩的书，解压会毁掉正文——
-    // 用「解压结果 vs 原始拼接」的 UTF-8 合法率择优。
-    let out = if utf8_score(&decoded) >= utf8_score(&raw_concat) {
-        decoded
-    } else {
-        raw_concat
-    };
+    // 脏书兜底：解压结果已合法 UTF-8（得分 1.0）时原始拼接不可能更优，跳过第二缓冲。
+    let mut out = decoded;
+    if c.compression != COMPRESSION_NONE && utf8_score(&out) < 1.0 {
+        let mut raw_concat = Vec::with_capacity(predicted);
+        for i in 0..c.text_record_count as usize {
+            let raw = c.record(i + 1)?;
+            let raw = remove_trailing_entries(&raw, c.trailing_flags);
+            raw_concat.extend_from_slice(raw);
+        }
+        if utf8_score(&raw_concat) > utf8_score(&out) {
+            out = raw_concat;
+        }
+    }
 
     // textLength 口径：描述解压后长度；仅在明显超长时裁剪，随后去掉尾部空白。
+    // truncate 原地收尾，避免 to_vec 再复制一份（Q1 第三份正文）。
     let mut end = out.len();
     if c.text_length > 0 && (c.text_length as usize) < end {
         end = c.text_length as usize;
@@ -118,7 +144,9 @@ fn assemble_text(c: &MobiContainer) -> RrkResult<Vec<u8>> {
     while end > 0 && matches!(out[end - 1], b' ' | b'\t' | b'\n' | b'\r' | 0) {
         end -= 1;
     }
-    Ok(out[..end].to_vec())
+    out.truncate(end);
+    out.shrink_to_fit(); // 收紧容量；正文以 Vec 持有，不再经 Arc::from 二次分配
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -193,39 +221,145 @@ fn split_spans(text: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
-/// 章标题：取清洗后第一个 Heading 块的文本；否则取首个段落匹配章标题启发式。
-fn derive_title(cleaned: &CleanResult) -> Option<String> {
-    for b in &cleaned.blocks {
-        if let Block::Heading { inlines, .. } = b {
-            let text: String = inlines
-                .iter()
-                .filter_map(|i| match i {
-                    rrk_model::Inline::Text { range, .. } => Some(range.slice(&cleaned.text)),
-                    _ => None,
-                })
-                .collect();
-            let t = text.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
+/// open 期单遍索引扫描（Q1）：不建 CleanResult、不整章 decode_text 拷贝。
+///
+/// 与旧路径（decode + clean_xhtml + derive_title）对齐的语义：
+/// - `has_text`：存在非空白正文 / 图片 / 分隔线（head·script·style·title 跳过）；
+/// - `title`：首个非空 h1–h4 文本；否则首个段落过 [`match_heading`] 启发式；
+/// - `char_len`：UTF-8 按非续字节计数；单字节编码（1252）按长度。
+///
+/// 峰值从「整章 String + tokenize Vec + CleanResult」降为 O(1) 附加分配
+/// （仅标题字符串），大章 open 不再随章体线性放大临时内存。
+fn scan_segment_index(seg: &[u8], encoding: u32) -> (bool, Option<String>, u32) {
+    // 字节级扫描：UTF-8 直接数字符；1252 每字节一字符。
+    let char_len = if encoding == 65001 {
+        seg.iter().filter(|&&b| b & 0xC0 != 0x80).count() as u32
+    } else {
+        seg.len() as u32
+    };
+
+    // 有损解码仅用于标签/文本扫描（实体与大小写）；避免 from_utf8 整章 to_string。
+    // 1252 路径与 decode_text 相同走 encoding_rs。
+    let text: Cow<'_, str> = if encoding == 65001 {
+        match std::str::from_utf8(seg) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => {
+                let (cow, _, _) = encoding_rs::UTF_8.decode(seg);
+                Cow::Owned(cow.into_owned())
             }
         }
-    }
-    for b in &cleaned.blocks {
-        if let Block::Paragraph { inlines, .. } = b {
-            let text: String = inlines
-                .iter()
-                .filter_map(|i| match i {
-                    rrk_model::Inline::Text { range, .. } => Some(range.slice(&cleaned.text)),
-                    _ => None,
-                })
-                .collect();
-            if let Some(t) = match_heading(text.trim()) {
-                return Some(t);
+    } else {
+        let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(seg);
+        Cow::Owned(cow.into_owned())
+    };
+
+    let mut has_text = false;
+    let mut title: Option<String> = None;
+    let mut first_para = String::new();
+    let mut skip_depth = 0u32;
+    let mut heading_level = 0u8; // 0 = 不在标题内
+    let mut heading_buf = String::new();
+    let mut para_buf = String::new();
+    let mut in_para = false;
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(gt) = text[i..].find('>').map(|p| i + p) else {
+                break;
+            };
+            let tag = &text[i + 1..gt];
+            let (is_close, name_raw) = if let Some(rest) = tag.strip_prefix('/') {
+                (true, rest)
+            } else {
+                (false, tag)
+            };
+            let name_end = name_raw
+                .find(|c: char| c.is_whitespace() || c == '/')
+                .unwrap_or(name_raw.len());
+            let name = &name_raw[..name_end];
+            let lname = name.to_ascii_lowercase();
+
+            if is_close {
+                match lname.as_str() {
+                    "head" | "script" | "style" | "title" => {
+                        if skip_depth > 0 {
+                            skip_depth -= 1;
+                        }
+                    }
+                    "h1" | "h2" | "h3" | "h4" if heading_level > 0 => {
+                        let t = heading_buf.trim();
+                        if !t.is_empty() && title.is_none() {
+                            title = Some(t.to_string());
+                        }
+                        heading_buf.clear();
+                        heading_level = 0;
+                    }
+                    "p" | "div" if in_para => {
+                        if first_para.is_empty() {
+                            let t = para_buf.trim();
+                            if !t.is_empty() {
+                                first_para = t.to_string();
+                            }
+                        }
+                        para_buf.clear();
+                        in_para = false;
+                    }
+                    _ => {}
+                }
+            } else {
+                match lname.as_str() {
+                    "head" | "script" | "style" | "title" => skip_depth += 1,
+                    "h1" | "h2" | "h3" | "h4" if skip_depth == 0 => {
+                        heading_level = lname.as_bytes()[1] - b'0';
+                        heading_buf.clear();
+                    }
+                    "p" | "div" if skip_depth == 0 && heading_level == 0 => {
+                        in_para = true;
+                        para_buf.clear();
+                    }
+                    "img" | "hr" if skip_depth == 0 => has_text = true,
+                    _ => {}
+                }
             }
-            break;
+            i = gt + 1;
+            continue;
+        }
+
+        // 文本节点
+        let next = text[i..].find('<').map(|p| i + p).unwrap_or(text.len());
+        if skip_depth == 0 {
+            let chunk = &text[i..next];
+            if chunk.chars().any(|c| !c.is_whitespace()) {
+                has_text = true;
+                if heading_level > 0 {
+                    heading_buf.push_str(chunk);
+                } else if in_para {
+                    para_buf.push_str(chunk);
+                }
+            }
+        }
+        i = next;
+    }
+
+    // 未闭合标签兜底
+    if heading_level > 0 && title.is_none() {
+        let t = heading_buf.trim();
+        if !t.is_empty() {
+            title = Some(t.to_string());
         }
     }
-    None
+    if title.is_none() && !first_para.is_empty() {
+        title = match_heading(&first_para);
+    } else if title.is_none() && in_para {
+        let t = para_buf.trim();
+        if !t.is_empty() {
+            title = match_heading(t);
+        }
+    }
+
+    (has_text, title, char_len)
 }
 
 /// 扫描 `<a ... filepos="N" ...>标题</a>` 锚点（MOBI6 目录页形态）。
@@ -430,9 +564,15 @@ impl MobiBook {
         // 只驻留 header 字段 + 装配全文，原始字节（含资源记录）按需读、读完即弃，
         // 不再整包驻留（实测 2× 内容驻留降到 ~1×）。
         let content_hash = src.content_fingerprint()?;
+        {
+        }
         let container = parse::parse(src.to_source()?)?;
+        {
+        }
         let raw = assemble_text(&container)?;
-        let raw_arc: Arc<[u8]> = Arc::from(raw);
+        let raw_arc: Vec<u8> = raw;
+        {
+        }
 
         let key = CacheKey::content(content_hash, CacheKind::OpenMobi);
         let (spans, entries, toc) = match cache
@@ -444,33 +584,27 @@ impl MobiBook {
             None => {
                 let spans = split_spans(&raw_arc);
 
-                // 章索引 + 清洗缓存需求（标题推导在构建期做一次）；空段（html 壳/空 pagebreak）过滤
+                // 章索引：单遍 scan_segment_index（Q1 流式标题/has_text/char_len），
+                // 不再整章 decode_text + clean_xhtml；空段（html 壳/空 pagebreak）过滤
                 let mut entries = Vec::new();
                 let mut titles: Vec<Option<String>> = Vec::new();
                 let mut kept_spans: Vec<(usize, usize)> = Vec::new();
                 for &(start, end) in &spans {
                     let seg = &raw_arc[start..end];
-                    let seg_str = parse::decode_text(seg, container.text_encoding);
-                    let cleaned = clean_xhtml(&seg_str);
-                    let has_text = cleaned.blocks.iter().any(|b| match b {
-                        Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => {
-                            !inlines.is_empty()
-                        }
-                        Block::Image { .. } | Block::Divider => true,
-                        Block::Quote { blocks } => !blocks.is_empty(),
-                    });
+                    let (has_text, title, char_len) =
+                        scan_segment_index(seg, container.text_encoding);
                     if !has_text && spans.len() > 1 {
                         continue;
                     }
                     kept_spans.push((start, end));
-                    titles.push(derive_title(&cleaned));
+                    titles.push(title);
                     let id = entries.len() as ChapterId;
                     entries.push(ChapterEntry {
                         id,
                         title: None, // 稍后回填
                         href: format!("mobi:{id}"),
                         byte_range: (start as u64, end as u64),
-                        char_len: seg_str.chars().count() as u32,
+                        char_len,
                         kind: ChapterKind::Text,
                         part: 0,
                     });
@@ -532,6 +666,8 @@ impl MobiBook {
                 }
 
                 cache.save(&key, &codec::encode(&spans, &entries, &toc));
+                {
+                }
                 (spans, entries, toc)
             }
         };
@@ -881,8 +1017,37 @@ mod tests {
 
     #[test]
     fn derive_title_from_heading() {
-        let cleaned = clean_xhtml("<h2>第二章 测试</h2><p>正文</p>");
-        assert_eq!(derive_title(&cleaned).as_deref(), Some("第二章 测试"));
+        let (has_text, title, _) = scan_segment_index(
+            "<h2>第二章 测试</h2><p>正文</p>".as_bytes(),
+            65001,
+        );
+        assert!(has_text);
+        assert_eq!(title.as_deref(), Some("第二章 测试"));
+    }
+
+    #[test]
+    fn scan_segment_paragraph_heading_fallback() {
+        // 无 h1–h4 时走首段 match_heading 启发式。
+        let (_, title, char_len) =
+            scan_segment_index("<p>第一章 开始</p><p>正文内容</p>".as_bytes(), 65001);
+        assert_eq!(title.as_deref(), Some("第一章 开始"));
+        assert!(char_len > 0);
+    }
+
+    #[test]
+    fn scan_segment_skips_head_and_script() {
+        let html = "<html><head><title>忽略</title><style>p{}</style></head></html>";
+        let (has_text, title, _) = scan_segment_index(html.as_bytes(), 65001);
+        // 仅 head/style，无可见正文
+        assert!(!has_text);
+        assert!(title.is_none());
+    }
+
+    #[test]
+    fn scan_segment_counts_utf8_chars_without_copy() {
+        // 「中文」= 2 字符；UTF-8 续字节不计入。
+        let (_, _, char_len) = scan_segment_index("中文".as_bytes(), 65001);
+        assert_eq!(char_len, 2);
     }
 
     /// open 索引载荷编解码回环（spans + 章表 + 目录）+ 损坏丢弃。
