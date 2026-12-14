@@ -21,7 +21,7 @@
 //       （open 索引缓存独立开关）/ `rrk_cache_set_disk_limit`（磁盘配额）；
 // v13 = 排版参数句柄化（`rrk_style_*` / `rrk_viewport_*`，四个排版出口
 //       只接 style/viewport 句柄）+ blocks JSON 增语义角色；
-// v14 = 样式扩展（段落间距/字间距/页边距 setter）+ `rrk_register_font_bytes` +
+// v14 = 样式扩展（段落间距/字间距/页边距 setter）+ 字体字节注册 +
 //       选区矩形 `rrk_rects_for_range` + hit_test 增 link/image 命中 +
 //       pages JSON 增 images / 行内样式位。
 #define RRK_ABI_VERSION 14
@@ -165,10 +165,10 @@ uint32_t rrk_style_set_para_indent_em(StyleHandle handle, float para_indent_em);
 // 设置对齐（0=Start 1=Center 2=End 3=Justify）。
 uint32_t rrk_style_set_align(StyleHandle handle, uint32_t align);
 
-// 设置段落间距 em 数（默认 0.35em；0 = 段落紧贴）。
+// 设置段落间距 em 数（默认 0.35em）。
 uint32_t rrk_style_set_para_spacing_em(StyleHandle handle, float para_spacing_em);
 
-// 设置字间距（px，默认 0.0；负值收紧）。
+// 设置字间距（px，默认 0.0）。
 uint32_t rrk_style_set_letter_spacing(StyleHandle handle, float letter_spacing);
 
 // 设置页面四边内边距（逻辑像素 px；排版时视口扣除边距，导出坐标自动偏移）。
@@ -178,12 +178,14 @@ uint32_t rrk_style_set_page_padding(StyleHandle handle,
                                     float right,
                                     float bottom);
 
-// 向内核排版器池注册自定义字体字节（TTF/OTF/TTC，additive ABI 14）。
+// 向内核排版器池注册自定义字体字节（TTF/OTF/TTC）：解决宿主（如 Flutter）与
+// 内核（Parley）跨引擎渲染字宽不一致的问题——两边同时加载同一份字体字节即可。
 //
-// 解决宿主（如 Flutter）与内核（Parley）跨引擎渲染字宽不一致：两边同时加载
-// 同一份字体字节即可。注册后新排版器自动加载，已存在的排版器立即追加。
-// 无法解析的字体字节返回 1003（Corrupt）。
-uint32_t rrk_register_font_bytes(const uint8_t *data_ptr, uintptr_t data_len);
+// # Safety
+// `data_ptr` 必须指向至少 `data_len` 字节的可读缓冲；内核在返回前拷贝，
+// 调用返回后宿主可立即释放该缓冲。
+uint32_t rrk_register_font_bytes(const uint8_t *data_ptr,
+                                 uintptr_t data_len);
 
 // 创建视口句柄（CSS 像素尺寸 + dpr）。
 uint64_t rrk_viewport_create(float width, float height, float dpr);
@@ -289,10 +291,10 @@ uint32_t rrk_page_at(BookHandle handle,
                      ViewportHandle viewport,
                      uint32_t *out_page);
 
-// 页内命中测试：(页内 x, y) → JSON
-// `{"offset","line","range":[s,e],"link":href|null,"image":key|null}`。
-// 坐标先查页内插图（image），再按行/run 内 cluster 表定位到合法 UTF-8
-// 字节偏移（offset）；落点若在正文内链区间内回填 link。
+// 页内命中测试：(页内 x, y) → 语义偏移 + 命中内链/插图。
+//
+// 文本落点走 `run_offset_at` 的 cluster 边界表（恒为合法 UTF-8 边界），
+// 再按章内链区间与页内插图矩形回填 `link` / `image`。
 uint32_t rrk_hit_test(BookHandle handle,
                       uint32_t chapter_id,
                       uint32_t page_index,
@@ -303,9 +305,12 @@ uint32_t rrk_hit_test(BookHandle handle,
                       uint8_t **out_ptr,
                       uintptr_t *out_len);
 
-// 选区/搜索高亮/划线笔记矩形反查（additive ABI 14）：给定章内 UTF-8 字节
-// 区间 `[start_byte, end_byte)`，返回它在目标页上的包围矩形 JSON：
-// `[{"x","y","w","h","line"}]`。区间跨页时宿主逐页调用。
+// 选区/搜索高亮/划线笔记矩形反查：给定章内 UTF-8 字节区间 `[start_byte, end_byte)`，
+// 返回它在目标页上的包围矩形列表 JSON：`[{"x":..,"y":..,"w":..,"h":..,"line":..}]`。
+//
+// # Safety
+// `out_ptr` / `out_len` 必须是可写的有效指针；成功时写入内核分配的缓冲，
+// 调用方负责 `rrk_buf_free`。
 uint32_t rrk_rects_for_range(BookHandle handle,
                              uint32_t chapter_id,
                              uint32_t page_index,
