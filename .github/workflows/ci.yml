@@ -72,12 +72,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
+          # 锁版本与 MReader 对齐（3.47.5）：channel: stable 漂移会让 demo
+          # 凭空多出新的 deprecated info → analyze 红（基线卫生，非代码退步）。
+          flutter-version: '3.47.5'
           channel: stable
       - name: demo analyze + test
         working-directory: demo/flutter_reader
         run: |
           flutter pub get
-          flutter analyze
+          # --no-fatal-infos：deprecation 级 info 不挡门禁（同 MReader 口径）；
+          # error / warning 仍致命。
+          flutter analyze --no-fatal-infos
           flutter test
 
   bench:
