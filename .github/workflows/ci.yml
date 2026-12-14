@@ -86,8 +86,11 @@ jobs:
           flutter test
 
   bench:
-    # 基准护栏（宽松阈值，只抓灾难性性能回归；精细调优本地测）
+    # 基准护栏：只报数值、不卡合并（continue-on-error）。
+    # 阈值与 runner 环境脱节（master 近两周 bench 约 2/3 红，远早于近期合入），
+    # 按产品经理 2026-12-14 拍板降级；按实测分布重标阈值见测试基建项。
     runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
