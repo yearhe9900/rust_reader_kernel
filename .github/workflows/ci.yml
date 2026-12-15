@@ -110,7 +110,7 @@ jobs:
         run: cargo run --release -p rrk-markup --example bench_markup
       - name: 检索/索引基准（bench 盲区）
         run: cargo run --release -p rrk-search --example bench_search
-      - name: 排版基准（P1 判据 ≤200ms/章）
+      - name: 排版基准（P1 判据 ≤500ms/样张冷排，阈值 2026-12-15 重标）
         run: cargo run --release -p rrk-layout --example bench_layout -- fixtures/sample.txt
       - name: FFI 出口基准（部件流/缓存命中/光栅化）
         run: cargo run --release -p rrk-ffi --example bench_ffi
