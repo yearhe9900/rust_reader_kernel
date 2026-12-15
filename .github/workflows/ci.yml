@@ -33,6 +33,17 @@ jobs:
           cargo build --release -p rrk-inspect
           ./target/release/rrk-inspect fixtures/sample.epub >/dev/null
           ./target/release/rrk-inspect fixtures/sample.cbz >/dev/null
+      - name: Q 样本回归（问题地图最小样本：表格/固定版式 EPUB + 生成的 MOBI 三型）
+        # 小 EPUB 入库（fixtures/）；24MiB 级 MOBI 不入库，CI 现场生成后 inspect。
+        # 补「CI 只有 4 个小 fixture」缺口（问题地图 Q8）。
+        run: |
+          ./target/release/rrk-inspect fixtures/table3x5.epub >/dev/null
+          ./target/release/rrk-inspect fixtures/fixed_layout.epub >/dev/null
+          python3 scripts/gen_samples/gen_mobi.py target/q14-samples
+          ./target/release/rrk-inspect target/q14-samples/big_image.mobi >/dev/null
+          ./target/release/rrk-inspect target/q14-samples/big_mixed.mobi >/dev/null
+          ./target/release/rrk-inspect target/q14-samples/big_text.mobi >/dev/null
+          echo "Q 样本 5/5 inspect 通过"
       - name: 规模化语料回归（深审 C4：200 章嵌套目录 + 内链 + 索引往返）
         # 有版权真书不入库；本测试用确定性生成的合成大书挡索引重建类回归
         run: cargo test -p rrk-epub corpus_scale -- --nocapture
