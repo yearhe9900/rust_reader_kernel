@@ -7,6 +7,22 @@
 
 ## [Unreleased]
 
+**ABI 14 → 15**（**增量**：既有符号与语义不变，新增表格结构）：
+
+- `Block::Table`：EPUB `<table>` 按行主序保留行列结构（`rows[r][c]` = 第 r 行
+  第 c 格的行内序列），不再拍平成连续 Caption 段落。
+- 部件流 JSON（`rrk_blocks_json`）新增 `"type":"table"` 块：`rows` 为格区间
+  二维数组（与 `p`/`h` 同款 `[start,end]` / `["key"]` 编码），宿主可按行列
+  渲染真表格。
+- 扁平块 `PlainBlock::Table`：格文本拼接（格间 `\t`、行间 `\n`）进
+  `search_text`（搜得到表里的字），`rows` 给出每格在拼接文本中的区间。
+- 分页视图 v1：表格按段落行主序排版（读优先）；连续滚动主路径由宿主按
+  行列渲染。内容缓存 codec 增表格标签（旧缓存自动失效重算）。
+
+宿主侧：Dart 封装 `kRrkAbiVersion = 15`；`RkBlock` 增 `rows` 字段
+（仅 `kind == "table"` 非空）。
+C 头文件与预编译原生库必须同步升级。
+
 **ABI 13 → 14**（**增量**：既有符号与语义不变，新增样式扩展/字体注册/选区矩形）：
 
 - 新增 `rrk_style_set_para_spacing_em` / `rrk_style_set_letter_spacing` /

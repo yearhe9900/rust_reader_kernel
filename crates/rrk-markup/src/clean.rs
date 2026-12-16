@@ -66,6 +66,15 @@ struct Cleaner {
     /// `<img>` 会把同一段切成多个 Paragraph，后续切片不得重复缩进。
     /// 当前块的语义角色（`flush` 一次后归 FirstOfSection，避免续段重复缩进）。
     block_role: rrk_model::ParagraphRole,
+    /// 表格收集深度（0 = 不在表格内）。仅最外层（depth==1）收集行列；
+    /// 嵌套 `<table>` 的文本并入当前格（v1：不产嵌套 Table 块）。
+    table_depth: u32,
+    /// 已完成的行（仅最外层 table 存活；`</table>` 时产出 `Block::Table`）。
+    table_rows: Vec<Vec<Vec<Inline>>>,
+    /// 当前行已完成的格。
+    table_row: Option<Vec<Vec<Inline>>>,
+    /// 当前格进行中的行内序列。
+    table_cell: Option<Vec<Inline>>,
 }
 
 impl Cleaner {
@@ -195,11 +204,33 @@ impl Cleaner {
             self.has_content = false;
             return;
         }
+        // 表格格内 flush：并入当前格（格内不产段落块；标题残级一并丢弃）。
+        if let Some(cell) = &mut self.table_cell {
+            self.heading_level.take();
+            cell.extend(inlines);
+            return;
+        }
         let block = match self.heading_level.take() {
             Some(level) => Block::Heading { level, inlines },
             None => Block::Paragraph { inlines, role },
         };
         self.out.blocks.push(block);
+    }
+
+    /// 收尾当前格（`</td>` / 换行前容错）。
+    fn end_table_cell(&mut self) {
+        if let Some(cell) = self.table_cell.take() {
+            self.table_row.get_or_insert_with(Vec::new).push(cell);
+        }
+    }
+
+    /// 收尾当前行（`</tr>` / `</table>` 前容错）；空行（无格）不入表。
+    fn end_table_row(&mut self) {
+        if let Some(row) = self.table_row.take() {
+            if !row.is_empty() {
+                self.table_rows.push(row);
+            }
+        }
     }
 }
 
@@ -227,6 +258,10 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
         last_was_ws: false,
         link_stack: Vec::new(),
         block_role: rrk_model::ParagraphRole::FirstOfSection,
+        table_depth: 0,
+        table_rows: Vec::new(),
+        table_row: None,
+        table_cell: None,
     };
 
     for token in tokenize(html) {
@@ -317,9 +352,8 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
                         c.flush();
                         c.block_role = rrk_model::ParagraphRole::Body;
                     }
-                    // 列表/引用/代码/表格：各自带语义角色，排版层默认不缩进。
-                    "li" | "tr" | "td" | "blockquote" | "header" | "footer" | "pre" | "table"
-                    | "ul" | "ol" => {
+                    // 列表/引用/代码：各自带语义角色，排版层默认不缩进。
+                    "li" | "blockquote" | "header" | "footer" | "pre" | "ul" | "ol" => {
                         c.flush();
                         if n == "pre" && !self_closing {
                             c.pre_depth += 1;
@@ -330,6 +364,32 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
                             "pre" => rrk_model::ParagraphRole::Pre,
                             _ => rrk_model::ParagraphRole::Caption,
                         };
+                    }
+                    // 表格：行主序收集格行内序列，仅最外层 table 产出
+                    // `Block::Table`（嵌套 table 的文本并入当前格，v1 口径）。
+                    "table" => {
+                        c.flush();
+                        if c.table_depth == 0 {
+                            c.table_rows.clear();
+                            c.table_row = None;
+                            c.table_cell = None;
+                        }
+                        c.table_depth += 1;
+                    }
+                    "tr" => {
+                        c.flush();
+                        if c.table_depth == 1 {
+                            c.end_table_cell();
+                            c.end_table_row();
+                            c.table_row = Some(Vec::new());
+                        }
+                    }
+                    "td" | "th" => {
+                        c.flush();
+                        if c.table_depth == 1 {
+                            c.end_table_cell();
+                            c.table_cell = Some(Vec::new());
+                        }
                     }
                     "strong" | "b" => c.bold_depth += 1,
                     "em" | "i" => c.italic_depth += 1,
@@ -367,12 +427,39 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
                             c.skip_depth -= 1;
                         }
                     }
-                    "p" | "div" | "section" | "article" | "li" | "tr" | "td" | "blockquote"
-                    | "header" | "footer" | "pre" | "table" | "ul" | "ol" => {
+                    "p" | "div" | "section" | "article" | "li" | "blockquote"
+                    | "header" | "footer" | "pre" | "ul" | "ol" => {
                         if n == "pre" && c.pre_depth > 0 {
                             c.pre_depth -= 1;
                         }
                         c.flush();
+                    }
+                    "td" | "th" => {
+                        c.flush();
+                        if c.table_depth == 1 {
+                            c.end_table_cell();
+                        }
+                    }
+                    "tr" => {
+                        c.flush();
+                        if c.table_depth == 1 {
+                            c.end_table_cell();
+                            c.end_table_row();
+                        }
+                    }
+                    "table" => {
+                        c.flush();
+                        if c.table_depth == 1 {
+                            c.end_table_cell();
+                            c.end_table_row();
+                            if !c.table_rows.is_empty() {
+                                let rows = std::mem::take(&mut c.table_rows);
+                                c.out.blocks.push(Block::Table { rows });
+                            }
+                        }
+                        if c.table_depth > 0 {
+                            c.table_depth -= 1;
+                        }
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => c.flush(),
                     "strong" | "b" => {
@@ -431,24 +518,37 @@ pub fn clean_xhtml(html: &str) -> CleanResult {
     }
     c.out.links.retain(|l| l.range.end > l.range.start);
     for b in &mut c.out.blocks {
-        let inlines = match b {
-            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => inlines,
-            _ => continue,
-        };
-        for i in inlines.iter_mut() {
-            if let Inline::Text { range, .. } = i {
-                if range.end > len {
-                    let start = range.start.min(len);
-                    *range = TextRange::new(start, len);
+        match b {
+            Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } => {
+                clamp_inlines(inlines, len);
+            }
+            Block::Table { rows } => {
+                for row in rows {
+                    for cell in row {
+                        clamp_inlines(cell, len);
+                    }
                 }
             }
+            _ => continue,
         }
-        inlines.retain(|i| match i {
-            Inline::Text { range, .. } => range.start < range.end,
-            _ => true,
-        });
     }
     c.out
+}
+
+/// 把行内区间夹到章文本长度内，丢弃空区间（段落/标题/表格格共用）。
+fn clamp_inlines(inlines: &mut Vec<Inline>, len: u32) {
+    for i in inlines.iter_mut() {
+        if let Inline::Text { range, .. } = i {
+            if range.end > len {
+                let start = range.start.min(len);
+                *range = TextRange::new(start, len);
+            }
+        }
+    }
+    inlines.retain(|i| match i {
+        Inline::Text { range, .. } => range.start < range.end,
+        _ => true,
+    });
 }
 
 #[cfg(test)]
@@ -469,6 +569,11 @@ mod tests {
                 Block::Image { key, .. } => format!("<img:{}>", key.0),
                 Block::Divider => "<hr>".into(),
                 Block::Quote { .. } => "<quote>".into(),
+                Block::Table { rows } => format!(
+                    "<table {}x{}>",
+                    rows.len(),
+                    rows.first().map(|r| r.len()).unwrap_or(0)
+                ),
             })
             .collect()
     }
@@ -739,5 +844,111 @@ mod fuzz_regress {
                 }
             }
         }
+    }
+
+    /// Q2：`<table>` 保留为 `Block::Table`（行主序），不拍平成 Caption 段落；
+    /// 表格前后的正文段落独立成块；格内行内样式与文本保留。
+    #[test]
+    fn table_preserves_rows_and_cells() {
+        let html = r#"<p>前文</p>
+<table border="1">
+<tr><td>姓名</td><td><b>分数</b></td></tr>
+<tr><td>张三</td><td>90</td></tr>
+</table>
+<p>后文</p>"#;
+        let r = clean_xhtml(html);
+        let tables: Vec<_> = r
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Table { rows } => Some(rows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 1, "应恰好一个表格块: {:?}", r.blocks);
+        let rows = tables[0];
+        assert_eq!(rows.len(), 2, "应有 2 行");
+        assert_eq!(rows[0].len(), 2, "首行应有 2 格");
+        assert_eq!(rows[1].len(), 2, "次行应有 2 格");
+
+        let cell_text = |cell: &[Inline]| -> String {
+            cell.iter()
+                .map(|i| match i {
+                    Inline::Text { range, .. } => range.slice(&r.text).to_string(),
+                    Inline::Image { key } => format!("<img:{}>", key.0),
+                })
+                .collect()
+        };
+        assert_eq!(cell_text(&rows[0][0]), "姓名");
+        assert_eq!(cell_text(&rows[0][1]), "分数");
+        assert_eq!(cell_text(&rows[1][0]), "张三");
+        assert_eq!(cell_text(&rows[1][1]), "90");
+
+        // 格内行内样式保留（<b> → BOLD）
+        if let Inline::Text { style, .. } = &rows[0][1][0] {
+            assert!(style.is_bold(), "格内加粗应保留");
+        } else {
+            panic!("格内首元素应为文本");
+        }
+
+        // 前后正文独立成块，不并入表格
+        assert!(
+            r.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph { .. })),
+            "前后段落应保留"
+        );
+        // 不得残留 Caption 段落（旧实现把格文本拍成 Caption）
+        assert!(
+            !r.blocks.iter().any(|b| matches!(
+                b,
+                Block::Paragraph {
+                    role: rrk_model::ParagraphRole::Caption,
+                    ..
+                }
+            )),
+            "表格不得产出 Caption 段落"
+        );
+    }
+
+    /// Q2：thead/tbody 透明穿过；无 `<tr>` 直接 `<td>` 也收进行；
+    /// 空表不产出块。
+    #[test]
+    fn table_structure_edge_cases() {
+        // thead/tbody 穿过
+        let r = clean_xhtml(
+            "<table><thead><tr><th>头</th></tr></thead><tbody><tr><td>体</td></tr></tbody></table>",
+        );
+        let Block::Table { rows } = &r.blocks[0] else {
+            panic!("应为表格块: {:?}", r.blocks);
+        };
+        assert_eq!(rows.len(), 2, "thead/tbody 各一行");
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[1].len(), 1);
+
+        // th 与 td 同格处理
+        let cell0: String = rows[0][0]
+            .iter()
+            .map(|i| match i {
+                Inline::Text { range, .. } => range.slice(&r.text),
+                Inline::Image { .. } => "",
+            })
+            .collect();
+        assert_eq!(cell0, "头");
+
+        // 空表不产出块
+        let r2 = clean_xhtml("<p>x</p><table></table><p>y</p>");
+        assert!(
+            !r2.blocks.iter().any(|b| matches!(b, Block::Table { .. })),
+            "空表不应产出块"
+        );
+        assert_eq!(
+            r2.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Paragraph { .. }))
+                .count(),
+            2,
+            "空表前后的段落保留"
+        );
     }
 }

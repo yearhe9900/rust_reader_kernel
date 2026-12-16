@@ -190,6 +190,9 @@ fn run() -> Result<(), String> {
                 }
                 Block::Quote { blocks } => println!("  [{i:>3}] QUOTE ({} 块)", blocks.len()),
                 Block::Divider => println!("  [{i:>3}] ---", ),
+                Block::Table { rows } => {
+                    println!("  [{i:>3}] TABLE ({} 行)", rows.len());
+                }
             }
         }
     }

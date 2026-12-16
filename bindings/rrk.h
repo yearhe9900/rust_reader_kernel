@@ -24,7 +24,7 @@
 // v14 = 样式扩展（段落间距/字间距/页边距 setter）+ 字体字节注册 +
 //       选区矩形 `rrk_rects_for_range` + hit_test 增 link/image 命中 +
 //       pages JSON 增 images / 行内样式位。
-#define RRK_ABI_VERSION 14
+#define RRK_ABI_VERSION 15
 
 // panic 被捕获时的错误码。
 #define ERR_PANIC 2001

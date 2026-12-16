@@ -142,6 +142,24 @@ impl Layouter {
                         height: style.font_size * 1.2,
                     });
                 }
+                // 分页视图 v1：格当段落行主序排（读优先）；真表格网格布局
+                // 记入后续迭代，连续滚动主路径由宿主渲染。
+                Block::Table { rows } => {
+                    for row in rows {
+                        for cell in row {
+                            self.layout_inlines(
+                                content,
+                                cell,
+                                style,
+                                false,
+                                rrk_model::ParagraphRole::Body,
+                                width,
+                                1.0,
+                                &mut flat,
+                            );
+                        }
+                    }
+                }
             }
         }
 

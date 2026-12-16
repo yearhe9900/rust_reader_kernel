@@ -25,7 +25,7 @@ import 'package:ffi/ffi.dart';
 /// v14 = 样式扩展（段落间距/字间距/页边距 setter）+ 字体字节注册 +
 ///       选区矩形 `rectsForRange` + hit_test 增 link/image 命中 +
 ///       pages JSON 增 images / 行内样式位。
-const int kRrkAbiVersion = 14;
+const int kRrkAbiVersion = 15;
 
 /// 内核错误（错误码语义见 rrk_model::RrkErrorKind）。
 class RrkException implements Exception {
@@ -951,35 +951,36 @@ class ChapterEntry {
 }
 
 class ChapterBlock {
-  ChapterBlock._(this.type, this.text, this.level, this.indent, this.key, this.alt);
-  final String type; // h / p / img / quote / hr
+  ChapterBlock._(this.type, this.text, this.level, this.indent, this.key, this.alt, this.rows);
+  final String type; // h / p / img / table
 
   /// 块文本（v9：由部件流按序重建——文本切自章文本字节、图片插
   /// `\u{FFFC}key\u{FFFC}` 标记，与旧格式内嵌 text 逐字节一致）。
+  /// 表格为格文本拼接（格间 `\t`、行间 `\n`）。
   final String? text;
   final int? level;
   final bool? indent;
   final String? key;
   final String? alt;
 
+  /// 表格行列（仅 `type == "table"`）：`rows[r][c]` = 第 r 行第 c 格文本，
+  /// 格内图片同样以 `\u{FFFC}key\u{FFFC}` 标记。宿主按此渲染真表格。
+  final List<List<String>>? rows;
+
   /// [js] 为 blocks JSON 数组；[text] 为同源正文的 UTF-8 字节（部件按区间切）。
   static List<ChapterBlock> _listFromJson(List<dynamic> js, Uint8List text) => js.map((e) {
         final parts = e['parts'] as List?;
         String? t;
         if (parts != null) {
-          final sb = StringBuffer();
-          for (final p in parts) {
-            if (p is List && p.length == 2) {
-              final s = p[0] as int;
-              final en = p[1] as int;
-              if (en > s && s >= 0 && en <= text.length) {
-                sb.write(utf8.decode(text.sublist(s, en)));
-              }
-            } else if (p is List && p.length == 1 && p[0] is String) {
-              sb.write('\u{FFFC}${p[0]}\u{FFFC}');
-            }
-          }
-          t = sb.toString();
+          t = _rebuildParts(parts, text);
+        }
+        List<List<String>>? rows;
+        if (e['type'] == 'table') {
+          rows = ((e['rows'] as List?) ?? const [])
+              .map((row) => ((row as List)).map((cell) => _rebuildParts(cell as List, text)).toList())
+              .toList();
+          // 表格 text = 格文本拼接（与内核 PlainBlock::Table 口径一致）
+          t = rows.map((r) => r.join('\t')).join('\n');
         }
         return ChapterBlock._(
             e['type'] as String,
@@ -987,8 +988,26 @@ class ChapterBlock {
             e['level'] as int?,
             e['indent'] as bool?,
             e['key'] as String?,
-            e['alt'] as String?);
+            e['alt'] as String?,
+            rows);
       }).toList();
+
+  /// 部件数组 → 文本（文本切章文字节、图片插标记；与内核重建口径逐字节一致）。
+  static String _rebuildParts(List parts, Uint8List text) {
+    final sb = StringBuffer();
+    for (final p in parts) {
+      if (p is List && p.length == 2) {
+        final s = p[0] as int;
+        final en = p[1] as int;
+        if (en > s && s >= 0 && en <= text.length) {
+          sb.write(utf8.decode(text.sublist(s, en)));
+        }
+      } else if (p is List && p.length == 1 && p[0] is String) {
+        sb.write('\u{FFFC}${p[0]}\u{FFFC}');
+      }
+    }
+    return sb.toString();
+  }
 
   @override
   String toString() => 'ChapterBlock($type ${text ?? key ?? ""})';

@@ -320,6 +320,11 @@ pub enum Block {
         blocks: Vec<Block>,
     },
     Divider,
+    /// 表格（EPUB `<table>`：行主序 `rows[r][c]` = 第 r 行第 c 格的行内序列）。
+    /// 格内只含行内内容；嵌套块级结构在解析层降为格内段落。
+    Table {
+        rows: Vec<Vec<Vec<Inline>>>,
+    },
 }
 
 impl Block {
@@ -332,6 +337,7 @@ impl Block {
             Block::Image { .. } => "Image",
             Block::Quote { .. } => "Quote",
             Block::Divider => "Divider",
+            Block::Table { .. } => "Table",
         }
     }
 }
@@ -387,15 +393,23 @@ pub enum PlainBlock {
         key: ResourceKey,
         alt: Option<String>,
     },
+    /// 表格（行主序）。`text` = 格文本拼接（格间 `\t`、行间 `\n`）——检索与
+    /// 片段视图；`rows[r][c]` = 第 r 行第 c 格在 `text` 中的字节区间（行列
+    /// 结构供宿主渲染真表格）。分页视图按段落行主序消费（读优先）。
+    Table {
+        text: String,
+        rows: Vec<Vec<TextRange>>,
+    },
 }
 
 impl PlainBlock {
-    /// 类型标签（与 FFI `blocks_json` 的 `type` 一致：`p` / `h` / `img`）。
+    /// 类型标签（与 FFI `blocks_json` 的 `type` 一致：`p` / `h` / `img` / `table`）。
     pub fn kind(&self) -> &'static str {
         match self {
             PlainBlock::Paragraph { .. } => "p",
             PlainBlock::Heading { .. } => "h",
             PlainBlock::Image { .. } => "img",
+            PlainBlock::Table { .. } => "table",
         }
     }
 }
@@ -443,6 +457,7 @@ impl PlainTextBlock {
             PlainBlock::Paragraph { text, .. } => text,
             PlainBlock::Heading { text, .. } => text,
             PlainBlock::Image { .. } => "",
+            PlainBlock::Table { text, .. } => text,
         }
     }
 
@@ -519,6 +534,60 @@ fn flatten_impl(text: &str, blocks: &[Block], want_spans: bool) -> Vec<PlainText
                     },
                     spans: Vec::new(),
                 }),
+                Block::Table { rows } => {
+                    // 格文本拼接（格间 \t、行间 \n）：检索/片段视图；
+                    // rows[r][c] 记录每格在拼接文本中的区间；spans 把格内
+                    // 文本映回章正文（命中可回锚点）。
+                    let mut plain = String::new();
+                    let mut cell_ranges: Vec<Vec<TextRange>> = Vec::with_capacity(rows.len());
+                    let mut spans: Vec<PlainSpan> = Vec::new();
+                    for (ri, row) in rows.iter().enumerate() {
+                        if ri > 0 {
+                            plain.push('\n');
+                        }
+                        let mut row_ranges = Vec::with_capacity(row.len());
+                        for (ci, cell) in row.iter().enumerate() {
+                            if ci > 0 {
+                                plain.push('\t');
+                            }
+                            let cell_start = plain.len() as u32;
+                            for i in cell {
+                                let s = plain.len() as u32;
+                                match i {
+                                    Inline::Text { range, .. } => {
+                                        plain.push_str(range.slice(text));
+                                        if want_spans {
+                                            spans.push(PlainSpan {
+                                                plain: TextRange::new(s, plain.len() as u32),
+                                                src: Some(*range),
+                                            });
+                                        }
+                                    }
+                                    Inline::Image { key } => {
+                                        plain.push(INLINE_IMAGE_MARKER);
+                                        plain.push_str(&key.0);
+                                        plain.push(INLINE_IMAGE_MARKER);
+                                        if want_spans {
+                                            spans.push(PlainSpan {
+                                                plain: TextRange::new(s, plain.len() as u32),
+                                                src: None,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            row_ranges.push(TextRange::new(cell_start, plain.len() as u32));
+                        }
+                        cell_ranges.push(row_ranges);
+                    }
+                    out.push(PlainTextBlock {
+                        block: PlainBlock::Table {
+                            text: plain,
+                            rows: cell_ranges,
+                        },
+                        spans,
+                    });
+                }
                 Block::Quote { blocks } => walk(text, blocks, want_spans, out),
                 Block::Divider => {}
             }
@@ -617,6 +686,11 @@ pub enum PartBlock {
         key: ResourceKey,
         alt: Option<String>,
     },
+    /// 表格部件流（行主序；格内为 [`TextPart`] 序列，与 `PlainBlock::Table`
+    /// 的格文本逐字节一致）。
+    Table {
+        rows: Vec<Vec<Vec<TextPart>>>,
+    },
 }
 
 /// 块树 → 部件流。降维口径与 [`flatten_blocks`] 完全一致：
@@ -642,6 +716,17 @@ pub fn block_parts(blocks: &[Block]) -> Vec<PartBlock> {
                         key: key.clone(),
                         alt: alt.clone(),
                     });
+                }
+                Block::Table { rows } => {
+                    let mut part_rows = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let mut cells = Vec::with_capacity(row.len());
+                        for cell in row {
+                            cells.push(parts_of(cell));
+                        }
+                        part_rows.push(cells);
+                    }
+                    out.push(PartBlock::Table { rows: part_rows });
                 }
                 Block::Quote { blocks } => walk(blocks, out),
                 Block::Divider => {}
@@ -903,7 +988,7 @@ mod tests {
                 PlainBlock::Paragraph { text, .. } | PlainBlock::Heading { text, .. } => {
                     text.clone()
                 }
-                PlainBlock::Image { .. } => String::new(),
+                PlainBlock::Image { .. } | PlainBlock::Table { .. } => String::new(),
             };
             assert!(
                 !text.is_empty(),
@@ -916,7 +1001,7 @@ mod tests {
                 PartBlock::Paragraph { parts, .. } | PartBlock::Heading { parts, .. } => {
                     parts.len()
                 }
-                PartBlock::Image { .. } => 1,
+                PartBlock::Image { .. } | PartBlock::Table { .. } => 1,
             };
             assert!(n > 0, "{} 变体在部件流里丢失", i.variant_name());
         }
@@ -942,13 +1027,16 @@ mod tests {
                 }],
             },
             Block::Divider,
+            Block::Table {
+                rows: vec![vec![vec![txt.clone()]]],
+            },
         ];
         assert_eq!(
             block_variants
                 .iter()
                 .map(|b| b.variant_name())
                 .collect::<Vec<_>>(),
-            vec!["Heading", "Paragraph", "Image", "Quote", "Divider"],
+            vec!["Heading", "Paragraph", "Image", "Quote", "Divider", "Table"],
             "Block 变体清单变了：同步 variant_name 与所有消费方的穷举分支"
         );
         for b in &block_variants {

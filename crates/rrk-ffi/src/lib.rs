@@ -54,7 +54,7 @@ use rrk_model::{
 /// v14 = 样式扩展（段落间距/字间距/页边距 setter）+ 字体字节注册 +
 ///       选区矩形 `rrk_rects_for_range` + hit_test 增 link/image 命中 +
 ///       pages JSON 增 images / 行内样式位。
-pub const RRK_ABI_VERSION: u32 = 14;
+pub const RRK_ABI_VERSION: u32 = 15;
 
 /// panic 被捕获时的错误码。
 pub const ERR_PANIC: u32 = 2001;
@@ -513,6 +513,25 @@ fn blocks_json(_text: &str, blocks: &[Block]) -> Vec<u8> {
                 }
                 s.push('}');
             }
+            rrk_model::PartBlock::Table { rows } => {
+                // ABI 15：表格行主序 `rows[r][c]` = 格内 parts（与 p/h 同款
+                // 区间编码）；分页视图按段落行主序消费，连续滚动由宿主渲染。
+                s.push_str("{\"type\":\"table\",\"rows\":[");
+                for (ri, row) in rows.iter().enumerate() {
+                    if ri > 0 {
+                        s.push(',');
+                    }
+                    s.push('[');
+                    for (ci, cell) in row.iter().enumerate() {
+                        if ci > 0 {
+                            s.push(',');
+                        }
+                        write_parts(cell, &mut s);
+                    }
+                    s.push(']');
+                }
+                s.push_str("]}");
+            }
         }
     }
     s.push(']');
@@ -818,6 +837,31 @@ mod tests {
             !json.contains("quote") && !json.contains("\"hr\""),
             "不应残留结构标记: {json}"
         );
+    }
+
+    /// ABI 15：表格出 `"type":"table"`，`rows` 为格区间二维数组（与 p/h 同款编码）。
+    #[test]
+    fn blocks_json_emits_table_rows() {
+        use rrk_model::{Inline, StyleFlags, TextRange};
+        let text: std::sync::Arc<str> = std::sync::Arc::from("姓名张三数学90");
+        let cell = |s: u32, e: u32| Inline::Text {
+            range: TextRange::new(s, e),
+            style: StyleFlags(0),
+        };
+        let blocks = vec![Block::Table {
+            rows: vec![
+                vec![vec![cell(0, 6)], vec![cell(6, 12)]],
+                vec![vec![cell(12, 18)], vec![cell(18, 20)]],
+            ],
+        }];
+        let json = String::from_utf8(blocks_json(&text, &blocks)).unwrap();
+        assert!(json.contains("\"type\":\"table\""), "应出表格类型: {json}");
+        assert!(json.contains("\"rows\":[["), "应出行主序格区间: {json}");
+        // 格编码与 p/h 同款：[start,end]
+        assert!(json.contains("[0,6]"), "首格区间: {json}");
+        assert!(json.contains("[18,20]"), "末格区间: {json}");
+        // 不得混入段落类型
+        assert!(!json.contains("\"type\":\"p\""), "表格不得拍成段落: {json}");
     }
 
     #[test]
