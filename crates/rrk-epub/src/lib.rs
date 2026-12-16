@@ -142,6 +142,17 @@ fn resolve_image_keys(blocks: &mut [Block], base_dir: &str, zip: &ZipArchive) {
                     }
                 }
             }
+            Block::Table { rows } => {
+                for row in rows {
+                    for cell in row {
+                        for i in cell {
+                            if let Inline::Image { key } = i {
+                                key.0 = resolve_key(base_dir, &key.0);
+                            }
+                        }
+                    }
+                }
+            }
             Block::Divider => {}
         }
     }
@@ -1632,5 +1643,59 @@ mod tests {
         let tail = EpubBook::parse_with_cache(&corpus_src(corpus_zip("改动尾部")), &cache).unwrap();
         assert_ne!(book.meta().content_hash, tail.meta().content_hash);
         assert_eq!(cache.misses(), misses_before + 1, "尾部改动不得命中旧索引");
+    }
+
+    /// Q2 验收：table3x5.epub 行列结构保留（5 行 × 3 格），表后段落不粘连。
+    #[test]
+    fn table3x5_fixture_preserves_row_column_structure() {
+        let src = ContentSource::from_path(std::path::Path::new(
+            "../../fixtures/table3x5.epub",
+        ));
+        let book = EpubBook::parse(&src).expect("table3x5.epub 应可解析");
+        let content = book.load_chapter(0).expect("首章应可加载");
+
+        let table = content
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Table { rows } => Some(rows),
+                _ => None,
+            })
+            .expect("表格应保留为 Block::Table（不得拍平成段落）");
+        assert_eq!(table.len(), 5, "应有 5 行");
+        for (i, row) in table.iter().enumerate() {
+            assert_eq!(row.len(), 3, "第 {i} 行应有 3 格");
+        }
+        // 行列内容逐格核对
+        let cell = |r: usize, c: usize| -> String {
+            table[r][c]
+                .iter()
+                .map(|i| match i {
+                    Inline::Text { range, .. } => range.slice(&content.text).to_string(),
+                    Inline::Image { key } => format!("<img:{}>", key.0),
+                })
+                .collect()
+        };
+        assert_eq!(cell(0, 0), "姓名");
+        assert_eq!(cell(1, 1), "数学");
+        assert_eq!(cell(4, 2), "92");
+
+        // 表后普通段落独立成块，不并入表格
+        assert!(
+            content
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph { .. })),
+            "表后段落应保留为独立段落"
+        );
+        assert_eq!(
+            content
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Table { .. }))
+                .count(),
+            1,
+            "应恰好一个表格块"
+        );
     }
 }

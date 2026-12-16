@@ -278,6 +278,33 @@ fn write_blocks(w: &mut W, blocks: &[Block]) {
                 write_blocks(w, blocks);
             }
             Block::Divider => w.u8(4),
+            Block::Table { rows } => {
+                w.u8(5);
+                w.u32(rows.len() as u32);
+                for row in rows {
+                    w.u32(row.len() as u32);
+                    for cell in row {
+                        // 格内行内序列走与 write_inlines 相同的单格编码
+                        // （但不写长度前缀外的外层 u32——这里按 parts_of 口径
+                        // 只写元素序列；为复用现有格式，直接内联同款编码）。
+                        w.u32(cell.len() as u32);
+                        for part in cell {
+                            match part {
+                                Inline::Text { range, style } => {
+                                    w.u8(0);
+                                    w.u32(range.start);
+                                    w.u32(range.end);
+                                    w.u8(style.0);
+                                }
+                                Inline::Image { key } => {
+                                    w.u8(1);
+                                    w.str(&key.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -312,6 +339,47 @@ fn read_blocks(r: &mut R) -> Option<Vec<Block>> {
             }
             3 => out.push(Block::Quote { blocks: read_blocks(r)? }),
             4 => out.push(Block::Divider),
+            5 => {
+                let n_rows = r.u32()? as usize;
+                if n_rows > r.d.len() {
+                    return None;
+                }
+                let mut rows = Vec::with_capacity(n_rows.min(4096));
+                for _ in 0..n_rows {
+                    let n_cells = r.u32()? as usize;
+                    if n_cells > r.d.len() {
+                        return None;
+                    }
+                    let mut row = Vec::with_capacity(n_cells.min(4096));
+                    for _ in 0..n_cells {
+                        let n_parts = r.u32()? as usize;
+                        if n_parts > r.d.len() {
+                            return None;
+                        }
+                        let mut cell = Vec::with_capacity(n_parts.min(4096));
+                        for _ in 0..n_parts {
+                            match r.u8()? {
+                                0 => {
+                                    let start = r.u32()?;
+                                    let end = r.u32()?;
+                                    let style = StyleFlags(r.u8()?);
+                                    cell.push(Inline::Text {
+                                        range: TextRange::new(start, end),
+                                        style,
+                                    });
+                                }
+                                1 => cell.push(Inline::Image {
+                                    key: ResourceKey(r.str()?),
+                                }),
+                                _ => return None,
+                            }
+                        }
+                        row.push(cell);
+                    }
+                    rows.push(row);
+                }
+                out.push(Block::Table { rows });
+            }
             _ => return None,
         }
     }
@@ -438,6 +506,15 @@ mod tests {
             },
             Block::Heading { level: 2, inlines: vec![Inline::Text { range: TextRange::new(15, 21), style: StyleFlags(0) }] },
             Block::Quote { blocks: vec![Block::Divider, Block::Image { key: ResourceKey("img/b.jpg".to_string()), alt: Some("图 b".to_string()), size_hint: Some((100, 50)) }] },
+            Block::Table {
+                rows: vec![
+                    vec![
+                        vec![Inline::Text { range: TextRange::new(0, 6), style: StyleFlags(0) }],
+                        vec![Inline::Text { range: TextRange::new(6, 9), style: StyleFlags(1) }],
+                    ],
+                    vec![vec![Inline::Image { key: ResourceKey("img/c.png".to_string()) }]],
+                ],
+            },
         ];
         let link_ranges = vec![LinkRange { range: TextRange::new(3, 9), href: "ch2.xhtml#s1".to_string() }];
         ChapterContent { id: 7, text, blocks, link_ranges }

@@ -690,4 +690,37 @@ mod tests {
         assert_eq!(st, "图示\n说明");
         assert!(block_search_text(&traced[2]).is_empty());
     }
+
+    /// Q2 硬要求：表格格文本必须进 `search_text`（搜得到表里的字），
+    /// 且命中可回映章正文坐标（`source_anchor`）。
+    #[test]
+    fn search_text_includes_table_cells() {
+        use rrk_model::{flatten_blocks_spans, Block, Inline, StyleFlags, TextRange};
+        // 章正文："姓名张三数学90" —— 两行两格（UTF-8：6+6+6+2 = 20 字节）
+        let text: Arc<str> = Arc::from("姓名张三数学90");
+        let cell = |s: usize, e: usize| Inline::Text {
+            range: TextRange::new(s as u32, e as u32),
+            style: StyleFlags(0),
+        };
+        let blocks = vec![Block::Table {
+            rows: vec![
+                vec![vec![cell(0, 6)], vec![cell(6, 12)]],
+                vec![vec![cell(12, 18)], vec![cell(18, 20)]],
+            ],
+        }];
+        let traced = flatten_blocks_spans(&text, &blocks);
+        let st = search_text(&traced);
+        assert!(st.contains("姓名"), "首格文本应可检索: {st:?}");
+        assert!(st.contains("张三"), "次格文本应可检索: {st:?}");
+        assert!(st.contains("90"), "末格文本应可检索: {st:?}");
+
+        // 单块视图：格间有分隔（不粘连成伪词），且命中可回映源坐标
+        let block_st = block_search_text(&traced[0]);
+        assert!(block_st.contains('\t') || block_st.contains('\n'), "格间应有分隔: {block_st:?}");
+        let abs = block_st.find("数学").expect("应能找到格内文本");
+        let src = traced[0]
+            .source_anchor(abs as u32)
+            .expect("表格命中应可回映章正文偏移");
+        assert_eq!(src, 12, "「数学」在章正文的偏移应为 12");
+    }
 }
