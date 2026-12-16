@@ -23,8 +23,10 @@
 //! 小文件（≤ 4 MiB）缓存失效键需要「任意字节变动 → 指纹变」，此时
 //! [`fingerprint_of`] 按块顺序读、增量哈希，峰值内存 = 一个块（默认 1 MiB）。
 //! 大文件为避开整盘顺序读，只采样长度 + 头/中/尾各 64 KiB；采样区间由
-//! [`rrk_model::fingerprint_sample_ranges`] 统一，路径源/内存源/整包同值。
-//! 代价是长度不变且只改非采样区间时可能复用旧缓存（见 `rrk-format` 文档）。
+//! [`rrk_model::fingerprint_sample_ranges`] 统一。
+//! **Q6**：路径源大文件指纹额外混入打开时 mtime——同路径换文件（即使大小、
+//! 采样窗全同）也必 miss；小文件仍走全量哈希，路径源/内存源同值不变。
+//! 代价：大文件路径源与内存源指纹不再同值（同内容两条路开各缓存一份）。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -74,6 +76,8 @@ pub struct FileSource {
     path: PathBuf,
     file: Mutex<File>,
     len: u64,
+    /// 打开时的 mtime（UNIX 纳秒）——大文件采样指纹混入，防同路径换文件误命中（Q6）。
+    mtime_nanos: u64,
 }
 
 impl FileSource {
@@ -83,14 +87,21 @@ impl FileSource {
         let file = File::open(&path).map_err(|e| {
             RrkError::io(format!("读取文件失败: {}", path.display())).with_context(e.to_string())
         })?;
-        let len = file
+        let meta = file
             .metadata()
-            .map_err(|e| RrkError::io("读取文件元信息失败").with_context(e.to_string()))?
-            .len();
+            .map_err(|e| RrkError::io("读取文件元信息失败").with_context(e.to_string()))?;
+        let len = meta.len();
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         Ok(Self {
             path,
             file: Mutex::new(file),
             len,
+            mtime_nanos,
         })
     }
 
@@ -106,7 +117,12 @@ impl ByteSource for FileSource {
     }
 
     fn fast_fingerprint(&self) -> Option<u64> {
-        sampled_fingerprint(self.len, |off, len| self.read_at(off, len).ok())
+        // 小文件：sampled 返回 None → fingerprint_of 走全量流式哈希（任意字节变动必失效）。
+        // 大文件：采样可能漏掉非采样区差异（Q6）；混入打开时 mtime——
+        // 同路径换文件（mtime 变）→ 指纹变 → 缓存 miss。代价：大文件路径源
+        // 与内存源指纹不再同值（同内容两条路开各缓存一份，正确性不受影响）。
+        let base = sampled_fingerprint(self.len, |off, len| self.read_at(off, len).ok())?;
+        Some(fnv1a64_update(base, &self.mtime_nanos.to_le_bytes()))
     }
 
     fn read_at(&self, off: u64, len: usize) -> RrkResult<Vec<u8>> {
@@ -231,10 +247,11 @@ impl Read for SourceReader {
 /// 内容指纹：小文件按块**顺序读 + 增量哈希**（峰值内存 = 一个块），大文件
 /// 走长度 + 头/中/尾稀疏采样（`ByteSource::fast_fingerprint` 提供）。
 ///
-/// 与 `rrk_format::content_fingerprint(&[u8])` **同值**（同一采样区间 +
-/// 同一 FNV-1a 序列 + 同一长度前缀），因此：
-/// - 路径源可以「不整包驻留」也算出与内存源一致的指纹；
-/// - 缓存键在两种源之间一致（同一本书走路径开书与走内存开书，命中同一缓存）。
+/// **小文件（≤ 4 MiB）**：与 `rrk_format::content_fingerprint(&[u8])` **同值**
+/// （全量流式哈希），路径源与内存源共享缓存键。
+/// **大文件（> 4 MiB）**：路径源指纹额外混入打开时 mtime（Q6——同路径换文件
+/// 即使大小、采样窗全同也必 miss）；内存源无 mtime。因此大文件路径源与
+/// 内存源指纹**不再同值**：同内容两条路开各缓存一份，正确性不受影响。
 ///
 /// 小文件块大小 1 MiB：IO 次数与内存占用折中（1 MiB 缓冲，顺序读几乎全命中页缓存）。
 /// 大文件稀疏指纹：总大小 + 头/中/尾各 64 KiB（区间由 `rrk_model` 统一给出，
@@ -313,17 +330,17 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// 流式指纹必须与「整包哈希」同值——这是路径源与内存源共享缓存键的前提。
+    /// 大文件内存源指纹 = 长度前缀 + 头/中/尾采样（与整包同值）。
+    /// 路径源另混 mtime（Q6），见 `path_fingerprint_includes_mtime`。
     #[test]
     fn streaming_fingerprint_equals_batch_fingerprint() {
         let dir = std::env::temp_dir().join("rrk_source_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fp.bin");
-        // > 4 MiB：同时覆盖稀疏快速指纹与流式/整包口径的一致性
+        // > 4 MiB：覆盖稀疏快速指纹与整包口径的一致性
         let data: Vec<u8> = (0..(5 * 1024 * 1024u32)).map(|i| (i % 97) as u8).collect();
         std::fs::write(&path, &data).unwrap();
 
-        // 大文件口径 = 长度前缀 + 头/中/尾采样；路径源与内存源必须同值。
         let mut batch = rrk_model::fnv1a64_update(
             rrk_model::FNV_INIT,
             &(data.len() as u64).to_le_bytes(),
@@ -334,9 +351,55 @@ mod tests {
             let start = off as usize;
             batch = rrk_model::fnv1a64_update(batch, &data[start..start + len]);
         }
-        let fs = FileSource::open(&path).unwrap();
-        assert_eq!(fingerprint_of(&fs).unwrap(), batch, "路径源指纹口径不一致");
         assert_eq!(fingerprint_of(&mem(&data)).unwrap(), batch, "内存源指纹口径不一致");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Q6：路径源大文件指纹混入 mtime——同路径换文件必 miss，同文件重开稳定。
+    #[test]
+    fn path_fingerprint_includes_mtime() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join("rrk_source_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("q6_mtime.bin");
+        // > 4 MiB 走采样路径
+        let data: Vec<u8> = (0..(5 * 1024 * 1024u32)).map(|i| (i % 97) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        // 钉 mtime，保证两次打开可区分
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)).unwrap();
+        drop(f);
+
+        let fp1 = fingerprint_of(&FileSource::open(&path).unwrap()).unwrap();
+
+        // 同文件重开（同 mtime）→ 指纹稳定
+        let fp2 = fingerprint_of(&FileSource::open(&path).unwrap()).unwrap();
+        assert_eq!(fp1, fp2, "同文件重开指纹应稳定");
+
+        // 换文件（同内容、仅 mtime 变）→ 指纹必变（Q6 核心）
+        std::fs::write(&path, &data).unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000)).unwrap();
+        drop(f);
+        let fp3 = fingerprint_of(&FileSource::open(&path).unwrap()).unwrap();
+        assert_ne!(fp1, fp3, "Q6: 同路径换文件（mtime 变）指纹必须变");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Q6：大文件路径源与内存源指纹不再同值（路径含 mtime）。
+    #[test]
+    fn large_path_and_mem_fingerprints_differ() {
+        let dir = std::env::temp_dir().join("rrk_source_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("q6_diff.bin");
+        let data: Vec<u8> = (0..(5 * 1024 * 1024u32)).map(|i| (i % 97) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let path_fp = fingerprint_of(&FileSource::open(&path).unwrap()).unwrap();
+        let mem_fp = fingerprint_of(&mem(&data)).unwrap();
+        assert_ne!(path_fp, mem_fp, "大文件路径源应混 mtime，与内存源不同值");
+
         std::fs::remove_file(&path).ok();
     }
 
